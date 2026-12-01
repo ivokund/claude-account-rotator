@@ -2,6 +2,15 @@
 
 What each version of the account rotator changed. To get each one as Claude Code starts, turn on auto-update: in `/plugin`, open **Marketplaces**, pick **claude-account-rotator** and choose **Enable auto-update**. To update by hand, run `claude plugin marketplace update claude-account-rotator`, then `claude plugin update account-rotator@claude-account-rotator`, and start a new session.
 
+## 0.6.0 - 2026-12-01
+
+- **Claude uses only the Chrome you picked.** With the Claude extension in several Chrome profiles, each signed in to another account, Claude could drive whichever profile matched the account its window was on, not the one picked under **Chrome** in the panel. A browser call over any other connection now waits, about 40 seconds, while the mod connects Claude in Chrome as the picked account, and then Claude carries on. A call made as a window opens waits for the window's own **Connect**. A subagent's call waits too, and is told to try again in a minute. A window Claude Code stops from switching gets no other profile's Chrome: the line above the prompt gives the command that brings the conversation back where it can connect.
+- **Connect no longer claims a connection it didn't make.** Pressing Esc while Chrome connected kept Claude Code from reconnecting it, yet the mod said Claude in Chrome was connected as the picked account and marked it **in use**, while Claude drove the other profile. The mod now says Chrome didn't move, claims no account, and connects it at Claude's next browser call.
+- **Says why Chrome won't connect.** Where **Connect** can't connect (Chrome closed, the picked account needing a sign-in, a reconnect that failed), a toast and the line above the prompt say so, with **Connect** to try again, also when the browser call was made as the window opened. The mod tries on Claude's behalf once a turn, so a Connect that keeps failing doesn't move the window back and forth.
+- **Two Chromes on one account count as connected.** With two Chrome profiles signed in to the same account, **Connect** said it failed.
+- **Use now, Rotate now and Remove wait for Connect.** A move during Connect's visit had it ask as the wrong account, and its way back undid the move. They are hidden while it runs, and a press from a panel drawn just before says to press again once it's done.
+- **Good to know.** After sleep or a network change, Claude Code reconnects Claude in Chrome by itself, as the account the window is on, which the mod can't see. With the extension in several profiles, quit and run `claude --resume <id>` to connect the picked one again.
+
 ## 0.5.3 - 2026-11-28
 
 - **`/clear`, `/resume` and `/branch` keep the window's account.** Each starts a new session in the same window, and the mod lost track of it: the footer and the band went blank, and when they came back the mod took the window to be on account 1. So the footer marked the wrong account, and the usage of the account really in use was saved as account 1's, for every window to see. The window now keeps its footer, its account and a switch still on its way.

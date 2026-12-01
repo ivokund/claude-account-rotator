@@ -9,6 +9,7 @@ import {
   availableNow,
   blockedAdvice,
   canConnectChrome,
+  isChromeSignedOut,
   glyph,
   hasReset,
   isSeatPlan,
@@ -382,6 +383,7 @@ function chromeProblem(view: View): string | undefined {
   const own = view.chromeAccountId
   const link = view.chrome
   if (own === undefined || view.chromeConnecting !== undefined || link?.isPaired) return undefined
+  if (isChromeSignedOut(view)) return `Chrome connects only as ${named(view, own)}, which needs a sign-in: press Sign in above the prompt.`
   if (link?.as === own) {
     return `No Chrome extension answers as ${named(view, own)}. Open Chrome and check its Claude extension is signed in with that email; if it is, restart Chrome.`
   }
@@ -397,7 +399,8 @@ function chromeRow(ui: Ui, view: View, a: Account, act: Actions) {
   const { Box, Text, Button } = ui
   const link = view.chrome
   const isConnecting = view.chromeConnecting === a.id
-  const isInUse = !isConnecting && link?.isPaired === true && (link.as ?? view.chromeAccountId) === a.id
+  // A connection whose account isn't known is no account's.
+  const isInUse = !isConnecting && link?.isPaired === true && link.as === a.id
   const canTry = view.chromeConnecting === undefined && (!view.isSwitchBlocked || view.activeId === a.id)
   const isAnswered = view.chromeAccountIds?.includes(a.id) === true
   const end = isConnecting ? (
@@ -488,7 +491,7 @@ function ChromeBand(ui: Ui, view: View, act: Actions) {
   return (
     <Box flexDirection="row" columnGap={2}>
       <Text color="warning">{`⚠ ${chromeProblem(view) ?? `Chrome isn't connected as ${named(view, own)}.`}`}</Text>
-      {canConnectChrome(view) && (
+      {canConnectChrome(view) && !isChromeSignedOut(view) && (
         <Button key="chrome-connect-band" variant="primary" onPress={act.connectChrome}>
           Connect
         </Button>
@@ -631,7 +634,8 @@ function lineEnd(ui: Ui, view: View, a: Account, act: Actions) {
               )
             )
           ) : (
-            health?.kind === 'ok' && <Button key={`use-${a.id}`} onPress={() => act.use(a.id)}>Use now</Button>
+            // A move while Connect visits would have it ask as another account, and its way back undo the move.
+            health?.kind === 'ok' && view.chromeConnecting === undefined && <Button key={`use-${a.id}`} onPress={() => act.use(a.id)}>Use now</Button>
           ),
         ),
       ]
@@ -774,7 +778,7 @@ export function Pane(ui: Ui, view: View, now: number, act: Actions) {
     ...view.accounts.map(a => accountRows(ui, view, a, now, act)),
     <Box key="add-row" flexDirection="row" columnGap={2}>
       <Button key="add" onPress={act.add}>+ Add an account</Button>
-      {view.accounts.length > 1 && <Button key="rotate" onPress={act.rotate}>Rotate now</Button>}
+      {view.accounts.length > 1 && view.chromeConnecting === undefined && <Button key="rotate" onPress={act.rotate}>Rotate now</Button>}
       {needsSignIn(view).length > 1 && <Button key="pane-sign-in-all" variant="primary" onPress={act.signInAll}>Sign in all</Button>}
     </Box>,
   ]

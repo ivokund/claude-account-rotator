@@ -15,12 +15,13 @@ import type { Account, FooterStyle, Health, Holder, Reading, RotateTo, StartOn, 
 import {
   CHROME_SERVER,
   CHROME_TOOL,
+  CONTINUE,
   EMPTY_VIEW,
   LEAVE_FIVE_HOUR,
   LEAVE_SEVEN_DAY,
   accountsDir,
   blockedText,
-  browsersFrom,
+  browsersIn,
   canConnectChrome,
   chromeNote,
   credentialFrom,
@@ -31,7 +32,10 @@ import {
   healthOf,
   identityFromProfile,
   identityFromStatus,
+  isChromeOnPick,
+  isChromeSignedOut,
   isLoginOf,
+  isOwnPrompt,
   isPolicyRefusal,
   isUnansweredCall,
   isSpent,
@@ -98,12 +102,12 @@ const USAGE_PAUSE_MAX_MS = 60 * 60_000
 const REFRESH_GUARD_MS = 8 * 60_000
 /** How long the mod waits on Claude in Chrome to list its browsers, connecting first, before going on without. */
 const CHROME_WAIT_MS = 15_000
+/** How long a browser call waits for the window's opening to start its own Connect, or choose not to, before going on without. */
+const OPEN_WAIT_MS = 30_000
 /** A file only macOS has: there Claude Code keeps logins in the keychain, elsewhere (Linux) in a file each. */
 const MACOS_MARKER = '/System/Library/CoreServices/SystemVersion.plist'
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage'
 const PROFILE_URL = 'https://api.anthropic.com/api/oauth/profile'
-const CONTINUE =
-  'Claude Code switched to another of your Claude accounts because the previous one hit its usage limit or lost its sign-in. Continue where you left off.'
 
 /** A plain reference, not an atom: after Claude Code empties the state it reads as never written, and the view before is used (see lastView). */
 const VIEW = { plugin: 'account-rotator', key: 'view' } as const
@@ -1034,8 +1038,10 @@ async function onStopFailure($: Host, error: string): Promise<void> {
 // it is signed in to. Claude in Chrome connects at its first call, as the login
 // the session's requests use then, and keeps that until it reconnects. So
 // Connect moves the session to the extension's account and connects there: as
-// the session opens, while it can still move, and when a browser call finds no
-// browser. The connection stays as the rotation moves the session on.
+// the session opens, while it can still move, when a browser call finds no
+// browser, and before any browser call over a connection not known to be made
+// there: a Chrome answering as another account is another Chrome profile, not
+// the one picked. The connection stays as the rotation moves the session on.
 
 type ChromeAnswer = 'paired' | 'unpaired' | 'failed' | 'absent'
 
@@ -1047,6 +1053,21 @@ let hasChromeMissed = false
 let isAskingChrome = false
 /** A turn hit a usage limit while Connect held the session on the extension's account: it carries on once the session is back. */
 let isCutByVisit = false
+/** A browser call this turn had Connect run: another waits for the person, so a Connect that can't connect it doesn't swing the session back and forth. */
+let hasChromeTried = false
+/** Whether a person is at the session: only then can a held browser call carry on, at their next message or the mod's. */
+let isInteractiveSession = false
+/** Settles once the window's opening has started its own Connect, or chosen not to: a browser call waits for that, not starting a second. */
+let opened: Promise<void> = Promise.resolve()
+/** A browser call has had Connect set to run, once its hook is done: calls meanwhile wait for it, as for one under way. */
+let isChromeScheduled = false
+/** The browser calls held back, by tool_use_id: one comes back as a refusal, which says nothing of a browser. */
+const heldCalls = new Set<string>()
+
+/** Whether the last switch has landed: Claude Code reads the sign-in again SETTLE_MS on, so a connection made now is made as the login switched to. */
+async function isSettled($: Host): Promise<boolean> {
+  return movedAt === undefined || (await $.clock.now()) - movedAt >= SETTLE_MS
+}
 
 /**
  * Asks Claude in Chrome which browsers answer, connecting it if this session
@@ -1067,7 +1088,7 @@ async function askChrome($: Host): Promise<ChromeAnswer> {
     isAskingChrome = false
   }
   if (answer === undefined || answer.isError) return 'failed'
-  const browsers = browsersFrom(answer.content.map(block => block.text ?? '').join(''))
+  const browsers = browsersIn(answer.content)
   return browsers === undefined ? 'failed' : browsers > 0 ? 'paired' : 'unpaired'
 }
 
@@ -1151,10 +1172,11 @@ function shouldConnectAtOpen(view: View, now: number): boolean {
  * the pane says how it went. Answers what the browsers did, where it asked them.
  */
 function connectChrome($: Host, isQuiet = false, tryId?: string, start?: Account): Promise<ChromeAnswer | undefined> {
+  isChromeScheduled = false
   if (isConnectingChrome) return Promise.resolve(undefined)
   isConnectingChrome = true
   return (async () => {
-    let done: { target: Account; answer: ChromeAnswer; isVisit: boolean } | undefined
+    let done: { target: Account; answer?: ChromeAnswer; isVisit: boolean } | undefined
     try {
       done = await connectingChrome($, isQuiet, tryId, start)
     } finally {
@@ -1196,18 +1218,26 @@ async function connectingChrome(
   isQuiet: boolean,
   tryId: string | undefined,
   start?: Account,
-): Promise<{ target: Account; answer: ChromeAnswer; isVisit: boolean } | undefined> {
+): Promise<{ target: Account; answer?: ChromeAnswer; isVisit: boolean } | undefined> {
   const view = await getView($)
   const target = view.accounts.find(a => a.id === (tryId ?? view.chromeAccountId))
   const from = view.accounts.find(a => a.id === view.activeId)
   if (target === undefined || from === undefined || !canConnectChrome({ ...view, chromeAccountId: target.id })) return undefined
+  // Quiet as the window opens, but for a browser call held for it: the person learns why no message comes.
+  const isTold = () => !isQuiet || isChromeAwaited
+  // A visit to an account with no sign-in would find no Claude in Chrome there, and a request sent meanwhile would fail.
+  const health = view.health[target.id]?.kind
+  if (health === 'login-needed' || health === 'logging-in') {
+    if (isTold()) tell($, `Claude in Chrome can't connect as Claude account ${label(target)} until it is signed in: press Sign in above the prompt.`)
+    return undefined
+  }
   // Tried for the extension: the account picked before stays its own until a browser answers as this one.
   const isTrial = target.id !== view.chromeAccountId
   // The session sits on the person's pick, which no request has confirmed yet: a visit goes back to it as theirs.
   const isPick = view.pending?.isPicked === true && view.pending.id === from.id
   const turning = await refreshingSoon($, view, target, await $.clock.now())
   if (turning !== undefined) {
-    if (!isQuiet) tell($, `Chrome can connect as account ${target.id} once account ${turning.account.id}'s token has refreshed: try again in a few minutes.`)
+    if (isTold()) tell($, `Chrome can connect as account ${target.id} once account ${turning.account.id}'s token has refreshed: try again in a few minutes.`)
     return undefined
   }
   await setView($, v => ({ ...v, chromeConnecting: target.id }))
@@ -1217,18 +1247,32 @@ async function connectingChrome(
   if (wait > 0) await $.clock.sleep(wait)
   // A connection made before, as whichever login the session was on then, is made again as this one.
   const before = await getView($)
-  if (before.chrome !== undefined || before.hasChrome === true) {
-    try {
-      await $.command.run({ command: 'mcp', args: `reconnect ${CHROME_SERVER}` })
-    } catch (error) {
-      await debug($, `/mcp reconnect ${CHROME_SERVER} failed: ${String(error)}`)
-    }
+  const isConnected = before.chrome !== undefined || before.hasChrome === true
+  // Whatever comes of it, the connection before may be gone: no account is claimed for it until a browser answers.
+  if (isConnected) await setView($, v => ({ ...v, chrome: { isPaired: false, ...(v.chrome?.hasFailed ? { hasFailed: true } : {}) } }))
+  // Claude Code runs no plugin's command after a Stop until the person sends a message: unrun, an ask would hear the connection before.
+  const ran =
+    !isConnected ||
+    (await $.command.run({ command: 'mcp', args: `reconnect ${CHROME_SERVER}` }).then(
+      () => true,
+      async error => {
+        await debug($, `/mcp reconnect ${CHROME_SERVER} didn't run: ${String(error)}`)
+        return false
+      },
+    ))
+  const asked = ran ? await askChrome($) : undefined
+  // Reconnected, a server with no tools lost them with its connection: that failed, Claude in Chrome isn't absent.
+  const answer = asked === 'absent' && isConnected ? 'failed' : asked
+  if (answer !== undefined) {
+    if (isTrial && answer === 'paired') await setChromeAccount($, target.id)
+    await noteChrome($, target, answer)
+    // Whether a browser answers as the extension's account: a trial that found none didn't ask there.
+    if (!isTrial || answer === 'paired') hasChromeMissed = answer === 'unpaired'
+    // Not known to be connected at all: the band offers Connect.
+    if (answer === 'failed') await setView($, v => ({ ...v, chrome: { isPaired: false, hasFailed: true } }))
+    // A browser call waits on it: the band says why no message comes.
+    else if (answer === 'unpaired' && isChromeAwaited) await setView($, v => ({ ...v, chrome: { ...(v.chrome ?? { isPaired: false }), hasFailed: true } }))
   }
-  const answer = await askChrome($)
-  if (isTrial && answer === 'paired') await setChromeAccount($, target.id)
-  await noteChrome($, target, answer)
-  // Whether a browser answers as the extension's account: a trial that found none didn't ask there.
-  if (!isTrial || answer === 'paired') hasChromeMissed = answer === 'unpaired'
   if (answer === 'paired') {
     // A browser answering as the account shows the switch took: the rotation need not wait for a response to say so. The person's pick it leaves be until one all the same.
     untaken.delete(target.id)
@@ -1239,16 +1283,28 @@ async function connectingChrome(
   if (to.id !== target.id) await leaveVisit($, to, start === undefined ? undefined : await startReason($, start), start === undefined && isPick)
   // The visit is where the new session stays: said as any switch is, once made.
   else if (start !== undefined && isVisit) toastSwitched($, await getView($), { id: start.id, from: from.id, since: 0, why: await startReason($, start) })
-  if (!isQuiet && answer === 'paired') tell($, `Claude in Chrome is connected as Claude account ${label(target)}.`)
-  if (!isQuiet && answer === 'unpaired') {
+  if (isTold()) {
     const back = isTrial ? view.accounts.find(a => a.id === view.chromeAccountId) : undefined
-    tell(
-      $,
-      `No Chrome extension answers as Claude account ${label(target)}. Open Chrome and check its Claude extension is signed in with that email; if it is, restart Chrome${isTrial ? ' and try again' : ''}.` +
-        (back === undefined ? '' : ` Claude in Chrome goes back to account ${label(back)}.`),
-    )
+    const goesBack = back === undefined ? '' : ` Claude in Chrome goes back to account ${label(back)}.`
+    if (answer === 'paired') tell($, `Claude in Chrome is connected as Claude account ${label(target)}.`)
+    if (answer === 'unpaired') {
+      tell(
+        $,
+        `No Chrome extension answers as Claude account ${label(target)}. Open Chrome and check its Claude extension is signed in with that email; if it is, restart Chrome${isTrial ? ' and try again' : ''}.` +
+          goesBack,
+      )
+    }
+    if (answer === 'failed') tell($, `Claude in Chrome didn't answer as Claude account ${label(target)}. ${isTrial ? 'Try again.' : 'Press Connect to try again.'}` + goesBack)
+    // The connection before stands, claimed by no one: a trial is the person's to press again; the extension's account, Claude's next browser call connects.
+    if (answer === undefined) {
+      tell(
+        $,
+        `Claude in Chrome didn't connect as Claude account ${label(target)}: Claude Code didn't run its reconnect, as after you press Esc. ` +
+          (isTrial ? 'Try again.' : "It connects at Claude's next browser call."),
+      )
+    }
   }
-  return { target, answer, isVisit }
+  return { target, ...(answer === undefined ? {} : { answer }), isVisit }
 }
 
 /**
@@ -1271,6 +1327,19 @@ async function leaveVisit($: Host, to: Account, why?: string, isPick = false): P
   if (target !== undefined) await switchTo($, target, whyLeave({ ...view, activeId: to.id }, now))
 }
 
+/** Connect, once the hook that asks for it is done: the turn waits on the hook, and Connect's /mcp reconnect waits on the turn. */
+function scheduleConnect($: Host): void {
+  isChromeScheduled = true
+  $.clock.after(0, () => void connectChrome($).catch(error => debug($, `Chrome connect failed: ${String(error)}`)))
+}
+
+/** A press that moves the session waits out Connect's visit: a move now would have Connect ask as another account, and its way back undo the move. */
+function unlessConnecting($: Host, work: () => Promise<unknown>): Promise<unknown> {
+  if (!isConnectingChrome && !isChromeScheduled) return work()
+  tell($, 'Claude in Chrome is connecting, which takes under a minute: press again once it is done.')
+  return Promise.resolve(undefined)
+}
+
 /**
  * After a call to one of Claude in Chrome's tools. One answered marks the
  * connection paired and, as the session's first, names the extension's
@@ -1280,8 +1349,9 @@ async function leaveVisit($: Host, to: Account, why?: string, isPick = false): P
  */
 async function onBrowserCall($: Host, isUnanswered: boolean): Promise<string | undefined> {
   const view = await getView($)
-  const isSure = movedAt === undefined || (await $.clock.now()) - movedAt >= SETTLE_MS
-  const as = view.chrome?.as ?? (isSure ? view.activeId : undefined)
+  const isSure = await isSettled($)
+  // Only a first connection is made as the login in use: one on record keeps its account, or none, as Connect left it.
+  const as = view.chrome !== undefined ? view.chrome.as : isSure ? view.activeId : undefined
   const chrome = { ...(as === undefined ? {} : { as }), isPaired: !isUnanswered, ...(isUnanswered ? { hasFailed: true } : {}) }
   const after = await setView($, v => ({ ...v, hasChrome: true, chrome }))
   if (!isUnanswered) {
@@ -1297,10 +1367,10 @@ async function onBrowserCall($: Host, isUnanswered: boolean): Promise<string | u
   }
   // Where Connect can't run: connected as the extension's account already, so Chrome may be closed, or the session can't move there.
   if (!canConnectChrome(after)) return chromeNote(after, after.chrome?.as === after.chromeAccountId ? 'no-browser' : 'blocked')
+  if (isChromeSignedOut(after)) return chromeNote(after, 'signed-out')
   isChromeAwaited = true
   if (hasChromeMissed) return chromeNote(after, 'no-browser')
-  // Once this hook is done: the turn waits on it, and Connect's /mcp reconnect waits on the turn.
-  $.clock.after(0, () => void connectChrome($).catch(error => debug($, `Chrome connect failed: ${String(error)}`)))
+  scheduleConnect($)
   return chromeNote(after, 'connecting')
 }
 
@@ -1485,20 +1555,20 @@ function actions($: Host): Actions {
   }
   return {
     togglePane: () => background(togglePane($)),
-    rotate: () => background(rotate($)),
+    rotate: () => background(unlessConnecting($, () => rotate($))),
     signInAll: () => background(signInAll($)),
     signInOne: id => background(signInOne($, id)),
     cancelSignIn: () => background(Promise.resolve(running?.return({ code: null, signal: 'SIGTERM' }))),
     add: () => background(addAccount($)),
     use: id =>
       background(
-        getView($).then(view => {
-          const account = view.accounts.find(a => a.id === id)
+        unlessConnecting($, async () => {
+          const account = (await getView($)).accounts.find(a => a.id === id)
           return account === undefined ? false : switchTo($, account, 'you picked it', { isPicked: true })
         }),
       ),
     askRemove: id => background(setView($, v => ({ ...v, removing: id }))),
-    remove: id => background(removeAccount($, id)),
+    remove: id => background(unlessConnecting($, () => removeAccount($, id))),
     setFooter: change => background(setFooter($, change)),
     setRotateTo: rotateTo => background(setRotateTo($, rotateTo)),
     setStartOn: startOn => background(setStartOn($, startOn)),
@@ -1517,7 +1587,7 @@ async function noteModel($: Host, model: string): Promise<boolean> {
 }
 
 /** First run makes the normal login number 1; then: which login this session uses, and Claude in Chrome connected as the extension's account. */
-async function boot($: Host, isInteractive: boolean): Promise<void> {
+async function boot($: Host, isInteractive: boolean, open: () => void = () => {}): Promise<void> {
   // Terminal.app is the terminal that names itself so and draws block characters from its font.
   const hasFontBlocks = (await $.env.get('TERM_PROGRAM')) === 'Apple_Terminal'
   await setView($, v => ({ ...v, hasFontBlocks }))
@@ -1567,6 +1637,8 @@ async function boot($: Host, isInteractive: boolean): Promise<void> {
     // A move that fails leaves the session on Claude Code's login, and the checks below their turn.
     await switchTo($, startOn, await startReason($, startOn), { isOpening: true }).catch(error => debug($, `starting on account ${startOn.id} failed: ${String(error)}`))
   }
+  // A browser call held for the opening finds Connect under way, or the session where it starts.
+  open()
   // A live sign-in names its login as it checks; one whose token has run out, from what `claude auth login` left in its folder.
   if (isStarting) await maybeRotate($)
   else await checkAll($)
@@ -1615,8 +1687,16 @@ async function takeUpSession($: Host): Promise<void> {
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    isInteractiveSession = e.isInteractive
+    // This start's own: a start again before this boot is done doesn't leave a call waiting on it for good.
+    let open: () => void = () => {}
+    opened = new Promise<void>(resolve => {
+      open = resolve
+    })
     const started = await next(e)
-    void boot($, e.isInteractive).catch(error => debug($, `start failed: ${String(error)}`))
+    void boot($, e.isInteractive, open)
+      .catch(error => debug($, `start failed: ${String(error)}`))
+      .finally(open)
     void $.ui.panes().then(panes => {
       isPaneShown = panes.some(p => p.id === PANE && p.isShown)
     })
@@ -1677,18 +1757,65 @@ export const register: Register = on => {
     return ran
   }).catch(($, e, next) => next(e))
 
-  // While Connect is under way a browser call would connect as the login being left: Claude waits, and is told when to carry on.
+  // Claude uses Chrome only over a connection made as the account picked for the extension: a Chrome answering as another
+  // is another profile. A call over any other, or while Connect is under way, waits while the mod connects it, and Claude is
+  // told when to carry on. In a session with no person at it nothing could carry on: its calls go as they are.
   on('tool.check', { tool: CHROME_TOOL }, async ($, e, next) => {
-    if (!isConnectingChrome || isAskingChrome) return next(e)
-    if (e.tool_use_id !== undefined) isChromeAwaited = true
-    return { decision: 'deny' as const, reason: chromeNote(await getView($), 'held') }
+    if (isAskingChrome) return next(e)
+    // Not for good: a slow check as the window opens doesn't hold the call past this.
+    await Promise.race([opened, $.clock.sleep(OPEN_WAIT_MS)])
+    const view = await getView($)
+    const isSettledNow = await isSettled($)
+    // No await from here to the decision: calls checked together each see what the one before decided.
+    const isUnderWay = isConnectingChrome || isChromeScheduled
+    if (!isUnderWay && (!isInteractiveSession || isChromeOnPick(view, isSettledNow))) return next(e)
+    if (e.tool_use_id !== undefined) heldCalls.add(e.tool_use_id)
+    const deny = (reason: string) => ({ decision: 'deny' as const, reason })
+    // What keeps Connect from it: the session can't move there, or the account needs a sign-in.
+    const stop = !canConnectChrome(view) ? 'blocked' : isChromeSignedOut(view) ? 'signed-out' : undefined
+    // Claude's own call, in the main loop or a subagent's. A plugin's or a hook's starts no Connect, and nothing tells it to carry on.
+    if (next.origin.plugin !== 'engine' || e.tool_use_id === undefined) return deny(chromeNote(view, stop ?? 'unready'))
+    // A subagent hears no message once it's connected: the main loop does.
+    const isAgent = e.agentId !== undefined
+    if (isUnderWay) {
+      if (!isAgent) isChromeAwaited = true
+      return deny(chromeNote(view, 'held', isAgent))
+    }
+    // Where Connect can't run, or already ran this turn and didn't connect it: the band says what to do.
+    const kind = stop ?? (hasChromeTried ? 'unconnected' : undefined)
+    if (kind !== undefined) {
+      if (kind === 'unconnected' && !isAgent) isChromeAwaited = true
+      const after = await setView($, v => ({ ...v, hasChrome: true, chrome: { ...(v.chrome ?? { isPaired: false }), hasFailed: true } }))
+      return deny(chromeNote(after, kind, isAgent))
+    }
+    if (!isAgent) isChromeAwaited = true
+    hasChromeTried = true
+    scheduleConnect($)
+    return deny(chromeNote(view, 'held', isAgent))
   }).catch(($, e, next) => next(e))
+
+  // One Connect a turn on Claude's behalf: a new one, as the person's next message starts, may try again. One the mod's own
+  // prompt starts may not, or a Connect that keeps failing would visit again and again with no one at the session.
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined && !isOwnPrompt(e.text)) hasChromeTried = false
+    return next(e)
+  })
+
+  // A turn the person stopped is not Claude's to carry on: a Connect that lands later tells no one to.
+  on('session.stop', async ($, e, next) => {
+    if (e.isTurnRunning) {
+      isChromeAwaited = false
+      isCutByVisit = false
+    }
+    return next(e)
+  })
 
   // Claude Code's words for a browser call that found no browser send the person to /login, which here signs in the wrong account.
   on('tool.call', { tool: CHROME_TOOL }, async ($, e, next) => {
     const done = await next(e)
-    // The mod's own question to Claude in Chrome is answered where it asked.
-    if (done.deny !== undefined || isAskingChrome) return done
+    // The mod's own question to Claude in Chrome is answered where it asked; a call it held back reached no browser.
+    const isHeld = e.tool_use_id !== undefined && heldCalls.delete(e.tool_use_id)
+    if (done.deny !== undefined || isAskingChrome || isHeld) return done
     const note = await onBrowserCall($, isUnansweredCall(e.tool, done.text ?? '', done.isError === true)).catch(async error => {
       await debug($, `browser call handling failed: ${String(error)}`)
       return undefined

@@ -664,6 +664,10 @@ export function stuckText(view: View, now: number): string | undefined {
   return `Account ${view.activeId} is out of usage, and this window can't switch accounts. ${login}${restartSteps(view)}`
 }
 
+/** What the mod submits to have Claude carry on once the session has moved, its turn cut short. */
+export const CONTINUE =
+  'Claude Code switched to another of your Claude accounts because the previous one hit its usage limit or lost its sign-in. Continue where you left off.'
+
 /** The MCP server Claude Code runs Claude in Chrome as, and the names of its tools. */
 export const CHROME_SERVER = 'claude-in-chrome'
 export const CHROME_TOOL = /^mcp__claude-in-chrome__/
@@ -681,6 +685,19 @@ export function browsersFrom(text: string): number | undefined {
     // Words, not a list: an error, which counts no browsers either way.
     return undefined
   }
+}
+
+/**
+ * How many browsers a `list_connected_browsers` answer lists: its first block
+ * that is a list. With several, Claude Code adds a block of words saying how
+ * to pick one. Undefined where no block is a list.
+ */
+export function browsersIn(blocks: readonly { text?: string }[]): number | undefined {
+  for (const block of blocks) {
+    const count = browsersFrom(block.text ?? '')
+    if (count !== undefined) return count
+  }
+  return undefined
 }
 
 /** How Claude Code's words for a browser call that found no browser begin, as a whole result rather than words on a page. */
@@ -711,6 +728,32 @@ export function canConnectChrome(view: View): boolean {
   return own !== undefined && view.hasChrome !== false && (!view.isSwitchBlocked || view.activeId === own)
 }
 
+/**
+ * Whether Claude in Chrome's connection is one made as the account picked for
+ * the extension, as far as the mod saw it made, or will be: with none made yet,
+ * the first call makes it as the sign-in the session uses, once a move has
+ * landed (`isSettled`). Claude uses Chrome only so: a Chrome that answers as
+ * another account is another Chrome profile, not the one picked. With none
+ * picked, or no Claude in Chrome, any connection is.
+ */
+export function isChromeOnPick(view: View, isSettled: boolean): boolean {
+  const own = view.chromeAccountId
+  if (own === undefined || view.hasChrome === false) return true
+  if (view.chrome !== undefined) return view.chrome.as === own
+  return isSettled && view.activeId === own
+}
+
+/** Whether the account picked for the extension needs a sign-in: Connect can't visit it until it has one. */
+export function isChromeSignedOut(view: View): boolean {
+  const kind = view.chromeAccountId === undefined ? undefined : view.health[view.chromeAccountId]?.kind
+  return kind === 'login-needed' || kind === 'logging-in'
+}
+
+/** Whether Claude Code submitted `text` for the mod, as it does to carry on: no message of the person's. */
+export function isOwnPrompt(text: string): boolean {
+  return text === CONTINUE || /^Claude in Chrome is connected as Claude account .+\. Continue where you left off\.$/.test(text)
+}
+
 /** What brings this conversation back in a new session, which starts on Claude Code's login, free to switch. */
 export function resumeCommand(view: View): string {
   return view.sessionId === undefined ? 'claude --continue' : `claude --resume ${view.sessionId}`
@@ -720,16 +763,21 @@ export function resumeCommand(view: View): string {
  * Why Claude is told about Claude in Chrome: a call held back while Connect is
  * under way, or one that found no browser, and then the mod connects it now,
  * or no browser answered there before, or the session can't move to the
- * extension's account, or no account is named for the extension.
+ * extension's account, or no account is named for the extension; or a call
+ * held back where Connect already ran this turn and didn't connect it, or
+ * where the extension's account needs a sign-in first; or one held back that
+ * Claude didn't make, a plugin's or a hook's, which Connect doesn't wait on.
  */
-export type ChromeNoteKind = 'held' | 'connecting' | 'no-browser' | 'blocked' | 'unset'
+export type ChromeNoteKind = 'held' | 'connecting' | 'no-browser' | 'blocked' | 'unset' | 'unconnected' | 'signed-out' | 'unready'
 
 /**
  * What Claude reads about Claude in Chrome, in place of Claude Code's advice
  * to /login, which in a session the mod moved signs in the account the
- * session is on: what happens now, and what to tell the user.
+ * session is on: what happens now, and what to tell the user. A subagent
+ * (`isAgent`) gets no message once it's connected: the session's main loop
+ * does, so it tries again in a minute, or says so in its report.
  */
-export function chromeNote(view: View, kind: ChromeNoteKind): string {
+export function chromeNote(view: View, kind: ChromeNoteKind, isAgent = false): string {
   const named = (id: string | undefined) => {
     const a = view.accounts.find(x => x.id === id)
     return a === undefined ? undefined : `Claude account ${a.id}${a.email === undefined ? '' : ` (${a.email})`}`
@@ -737,11 +785,31 @@ export function chromeNote(view: View, kind: ChromeNoteKind): string {
   const own = `${named(view.chromeAccountId) ?? 'one account'}, the account the user's Chrome extension is signed in to`
   const as = named(view.chrome?.as)
   const found = as === undefined ? 'Claude in Chrome found no browser.' : `Claude in Chrome connected as ${as} and found no browser.`
-  const wait = "End your turn now: you'll get a message once it's connected."
+  const wait = isAgent ? 'Wait a minute, then make the browser call again.' : "End your turn now: you'll get a message once it's connected."
+  const ask = isAgent ? 'Say in your report that the user' : 'Ask the user to'
+  const then = isAgent ? '' : " You'll get a message once it's connected."
   const noLogin = "Don't suggest /login: it doesn't fix this."
+  // Tried for the extension, it connects as the account tried.
+  const to = view.chromeConnecting !== undefined && view.chromeConnecting !== view.chromeAccountId ? named(view.chromeConnecting) : undefined
   switch (kind) {
     case 'held':
-      return `The account-rotator mod is connecting Claude in Chrome as ${own}, which takes under a minute; browser calls wait until then. ${wait}`
+      return `The account-rotator mod is connecting Claude in Chrome as ${to ?? own}, which takes under a minute; browser calls wait until then. ${wait}`
+    case 'unconnected':
+      return (
+        `Claude in Chrome isn't connected as ${own}, and the account-rotator mod couldn't connect it just now. ` +
+        `${ask} press Connect above the prompt.${then} ${noLogin}`
+      )
+    case 'signed-out':
+      return (
+        `Claude in Chrome connects only as ${own}, and that account needs a sign-in first. ` +
+        `${ask} press Sign in above the prompt, then ask for the browser again. ${noLogin}`
+      )
+    case 'unready': {
+      const who = to ?? named(view.chromeAccountId) ?? 'the account picked for it'
+      return view.chromeConnecting !== undefined
+        ? `Claude in Chrome isn't connected as ${who} yet: the account-rotator mod is connecting it now, in under a minute.`
+        : `Claude in Chrome isn't connected as ${who} in this session yet: the account-rotator mod connects it at Claude's next browser call.`
+    }
     case 'connecting':
       return `${found} The account-rotator mod is now ${view.chrome?.as === view.chromeAccountId ? 'reconnecting' : 'connecting'} it as ${own}, which takes under a minute. ${wait} ${noLogin}`
     case 'no-browser':
@@ -754,7 +822,7 @@ export function chromeNote(view: View, kind: ChromeNoteKind): string {
       )
     case 'blocked':
       return (
-        `${found} This session can't connect it as ${own}: Claude Code doesn't let this session switch accounts. ` +
+        `Claude in Chrome isn't connected as ${own}, and this session can't connect it: Claude Code doesn't let this session switch accounts. ` +
         `Tell the user that to use Chrome, they quit Claude Code (in a background session, with /stop: /exit only detaches) and run \`${resumeCommand(view)}\` in a terminal, which brings this conversation back with Chrome connected. ${noLogin}`
       )
     case 'unset':

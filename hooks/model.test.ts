@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import type { Reading, RotateTo, View } from '../types'
-import { DEFAULT_FOOTER, accountsDir, agoText, availableNow, blockedAdvice, braille, browsersFrom, chromeNote, credentialFrom, credentialsFile, footerStyleFrom, healthOf, identityFromProfile, isNoBrowser, isPolicyRefusal, isUnansweredCall, isSpent, keychainItem, nextReset, pickStart, pickTarget, pie, roomOf, readingAge, readingFromUsage, restartSteps, retryAfter, scopeOf, rotateToFrom, shouldLeave, slotFromEnv, spentReading, roomColor, startWhy, storageDir, stuckText, usageReadAt, windowPct, withModelWeeks } from './model'
+import { DEFAULT_FOOTER, accountsDir, agoText, availableNow, blockedAdvice, braille, browsersFrom, browsersIn, chromeNote, credentialFrom, credentialsFile, footerStyleFrom, healthOf, identityFromProfile, isChromeOnPick, isNoBrowser, isPolicyRefusal, isUnansweredCall, isSpent, keychainItem, nextReset, pickStart, pickTarget, pie, roomOf, readingAge, readingFromUsage, restartSteps, retryAfter, scopeOf, rotateToFrom, shouldLeave, slotFromEnv, spentReading, roomColor, startWhy, storageDir, stuckText, usageReadAt, windowPct, withModelWeeks } from './model'
 
 const NOW = Date.parse('2026-10-12T10:00:00Z')
 const LATER = '2026-10-12T12:00:00Z'
@@ -456,6 +456,12 @@ test('reads a Retry-After header as seconds or an HTTP date, from now', () => {
 })
 
 test('counts the browsers Claude in Chrome lists, and knows its words for none answering', () => {
+  // With several, Claude Code adds words of its own: the list is whichever block is one.
+  const two = '[{"deviceId":"a"},{"deviceId":"b"}]'
+  expect(browsersIn([{ text: two }, { text: '2 browsers are connected. Use select_browser to pick one.' }])).toBe(2)
+  expect(browsersIn([{ text: '2 browsers are connected. Use select_browser to pick one.' }, { text: two }])).toBe(2)
+  expect(browsersIn([{ text: 'Browser extension is not connected.' }])).toBeUndefined()
+  expect(browsersIn([])).toBeUndefined()
   expect(browsersFrom('[{"deviceId":"d","name":"Browser 1","osPlatform":"macOS","isLocal":true}]')).toBe(1)
   expect(browsersFrom('[]')).toBe(0)
   expect(browsersFrom('Browser extension is not connected.')).toBeUndefined()
@@ -477,6 +483,15 @@ test('the notes about Claude in Chrome say what the mod does now and what to tel
       "End your turn now: you'll get a message once it's connected. Don't suggest /login: it doesn't fix this.",
   )
   expect(chromeNote(base, 'held')).toMatch(/^The account-rotator mod is connecting Claude in Chrome as Claude account 1 \(one@example\.com\).* End your turn now/)
+  // Tried for the extension, the account it connects as is the one being tried.
+  expect(chromeNote({ ...base, chromeConnecting: '2' }, 'held')).toMatch(/^The account-rotator mod is connecting Claude in Chrome as Claude account 2 \(two@example\.com\)/)
+  // A subagent tries again itself: the message once it's connected goes to the main loop.
+  expect(chromeNote(base, 'held', true)).toMatch(/ Wait a minute, then make the browser call again\.$/)
+  expect(chromeNote(onTwo, 'unconnected', true)).toMatch(/Say in your report that the user press Connect above the prompt\. Don't suggest/)
+  expect(chromeNote(onTwo, 'unconnected')).toBe(
+    "Claude in Chrome isn't connected as Claude account 1 (one@example.com), the account the user's Chrome extension is signed in to, and the account-rotator mod couldn't connect it just now. " +
+      "Ask the user to press Connect above the prompt. You'll get a message once it's connected. Don't suggest /login: it doesn't fix this.",
+  )
   expect(chromeNote(onTwo, 'no-browser')).toMatch(/^No Chrome extension answers as Claude account 1 \(one@example\.com\), the account picked for it in the Claude accounts panel: .* If it is another account, they press Use for Chrome or Try to connect next to it .* If it matches, they restart Chrome and press Connect above the prompt\./)
   const blocked = { ...onTwo, isSwitchBlocked: true }
   expect(chromeNote(blocked, 'blocked')).toMatch(
@@ -485,5 +500,22 @@ test('the notes about Claude in Chrome say what the mod does now and what to tel
   // Connected as the extension's account in a session that can't move: no Connect to press, Chrome to open.
   expect(chromeNote({ ...blocked, chrome: { as: '1', isPaired: false } }, 'no-browser')).toMatch(/If it matches, they restart Chrome, then you try again\./)
   expect(chromeNote({ ...onTwo, chromeAccountId: undefined }, 'unset')).toMatch(/doesn't know which one that is\. Ask the user to press Use for Chrome or Try to connect next to it under Chrome in the Claude accounts panel/)
-  for (const kind of ['held', 'connecting', 'no-browser', 'blocked', 'unset'] as const) expect(chromeNote(onTwo, kind)).not.toMatch(/Run \/login|run \/login/)
+  for (const kind of ['held', 'connecting', 'no-browser', 'blocked', 'unset', 'unconnected', 'signed-out', 'unready'] as const) expect(chromeNote(onTwo, kind)).not.toMatch(/Run \/login|run \/login/)
+})
+
+test('Claude in Chrome is on the account picked for the extension only where its connection was made as it, or the first one will be', () => {
+  const base = { ...view({ '1': [10, 10], '2': [10, 10] }), chromeAccountId: '2', activeId: '1' }
+  // None picked, or no Claude in Chrome: nothing to hold to.
+  expect(isChromeOnPick({ ...base, chromeAccountId: undefined }, true)).toBe(true)
+  expect(isChromeOnPick({ ...base, hasChrome: false }, true)).toBe(true)
+  // Connected: as the account picked, or not.
+  expect(isChromeOnPick({ ...base, chrome: { as: '2', isPaired: true } }, true)).toBe(true)
+  expect(isChromeOnPick({ ...base, chrome: { as: '2', isPaired: false, hasFailed: true } }, true)).toBe(true)
+  expect(isChromeOnPick({ ...base, chrome: { as: '1', isPaired: true } }, true)).toBe(false)
+  // A connection reconnected, or made over a move, is no one's until Connect asks.
+  expect(isChromeOnPick({ ...base, activeId: '2', chrome: { isPaired: false } }, true)).toBe(false)
+  // Not connected yet: the first call connects as the account the session is on, once a move has landed.
+  expect(isChromeOnPick({ ...base, activeId: '2' }, true)).toBe(true)
+  expect(isChromeOnPick({ ...base, activeId: '2' }, false)).toBe(false)
+  expect(isChromeOnPick(base, true)).toBe(false)
 })

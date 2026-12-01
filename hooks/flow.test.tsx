@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine, MockClock } from 'claude-code/testing'
 import type { On, ProcessRunResult, SessionRateLimit, ToolCallArgs } from 'claude-code'
 
-import { DEFAULT_FOOTER, credentialFrom, keychainItem, roomColor } from './model'
+import { CONTINUE, DEFAULT_FOOTER, credentialFrom, keychainItem, roomColor } from './model'
 
 const NOW = Date.parse('2026-10-12T10:00:00Z')
 const HOUR = 3600_000
@@ -54,9 +54,12 @@ type World = {
    * Claude in Chrome, where the session has it: the slots of the accounts a
    * Chrome extension is signed in to, one per Chrome profile, and the slot its
    * connection was made as. `asText`: Claude Code words a call that finds no
-   * browser as an ordinary result, not an error.
+   * browser as an ordinary result, not an error. `reconnect`: how the next
+   * `/mcp reconnect` goes: refused, as Claude Code refuses a plugin's command
+   * after a Stop until the person sends input, or run and failed, the server
+   * left without its tools (`isGone`) until a reconnect that works.
    */
-  chrome?: { extensions: string[]; as?: string; asText?: boolean }
+  chrome?: { extensions: string[]; as?: string; asText?: boolean; reconnect?: 'refused' | 'failed'; isGone?: boolean }
   /** The slot in use at each of the mod's calls to Claude in Chrome, the session having it or not. */
   chromeAsked: string[]
   /** The slash commands the mod ran, as typed. */
@@ -228,15 +231,19 @@ function world(on: On, w: World, store: Record<string, unknown>): MockClock {
   })
   // Claude in Chrome connects at its first call, as the slot the session is on then, until `/mcp reconnect`;
   // a browser answers only where that is an account a Chrome extension is signed in to.
-  const isAnswered = (chrome: NonNullable<World['chrome']>) => {
+  const answering = (chrome: NonNullable<World['chrome']>) => {
     chrome.as ??= slot
-    return chrome.extensions.includes(chrome.as)
+    return chrome.extensions.filter(x => x === chrome.as).length
   }
+  const isAnswered = (chrome: NonNullable<World['chrome']>) => answering(chrome) > 0
   on('mcp.call', (_$, e) => {
     w.chromeAsked.push(slot)
-    if (w.chrome === undefined) return { deny: `no connected MCP tool "${e.tool}" on a server named "${e.server}"` }
-    const browsers = isAnswered(w.chrome) ? [{ deviceId: 'device-1', name: 'Browser 1', osPlatform: 'macOS', isLocal: true }] : []
-    return { value: { content: [{ type: 'text', text: JSON.stringify(browsers) }], isError: false } }
+    if (w.chrome === undefined || w.chrome.isGone) return { deny: `no connected MCP tool "${e.tool}" on a server named "${e.server}"` }
+    const count = answering(w.chrome)
+    const browsers = Array.from({ length: count }, (_, i) => ({ deviceId: `device-${i + 1}`, name: `Browser ${i + 1}`, osPlatform: 'macOS', isLocal: i === 0 }))
+    // With more than one, Claude Code adds a block saying how to pick one.
+    const more = count > 1 ? [{ type: 'text', text: `${count} browsers are connected. Use select_browser to pick one.` }] : []
+    return { value: { content: [{ type: 'text', text: JSON.stringify(browsers) }, ...more], isError: false } }
   })
   on('tool.call', { tool: /^mcp__claude-in-chrome__/ }, (_$, e) => {
     const isListed = e.tool.endsWith('__list_connected_browsers')
@@ -248,10 +255,15 @@ function world(on: On, w: World, store: Record<string, unknown>): MockClock {
     if (w.chrome?.asText === true) return { result: [{ type: 'text', text: NO_BROWSER }], text: NO_BROWSER }
     return { isError: true as const, result: NO_BROWSER, text: NO_BROWSER }
   })
+  // /mcp is a panel: plugins get none of its words, only whether it ran.
   on('command.run', { command: 'mcp' }, (_$, e) => {
     w.commands.push(`/mcp ${e.args}`)
-    if (w.chrome !== undefined && e.args === 'reconnect claude-in-chrome') delete w.chrome.as
-    return { text: 'Successfully reconnected to claude-in-chrome' }
+    if (w.chrome !== undefined && e.args === 'reconnect claude-in-chrome') {
+      if (w.chrome.reconnect === 'refused') throw new Error('the session was stopped and nobody has sent input since')
+      delete w.chrome.as
+      w.chrome.isGone = w.chrome.reconnect === 'failed'
+    }
+    return {}
   })
   on('prompt.submit', (_$, e) => {
     w.submitted.push(e.text)
@@ -259,6 +271,8 @@ function world(on: On, w: World, store: Record<string, unknown>): MockClock {
   })
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  on('session.stop', (_$, e) => ({ isTurnRunning: e.isTurnRunning }))
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
   on('classic.SessionStart', () => ({}))
   on('session.id', () => ({ value: w.sessionId ?? 'session-1' }))
   on('session.model', () => ({ value: w.model ?? 'claude-opus-5-5' }))
@@ -1967,6 +1981,20 @@ const BAND_PROPS = { hasSurvey: false, isCollapsed: false, isWorking: false, max
 const browse = ($: Engine, tool: string, args: Record<string, unknown> = {}) =>
   $.tool.call({ tool: `mcp__claude-in-chrome__${tool}`, ...args } as unknown as ToolCallArgs)
 
+/** Logins 1 and 2 signed in, both with room. */
+async function bothRoomy(w: World): Promise<void> {
+  w.keychain['Claude Code-credentials'] = blob('tok-1')
+  w.keychain[await keychainItem(SLOT2)] = blob('tok-2')
+  w.usage['tok-1'] = [20, 30]
+  w.usage['tok-2'] = [10, 30]
+}
+
+/** What Claude reads of a browser call the mod held back: Claude Code's refusal, then the mod's words. */
+const refusal = (called: { text?: string; isError?: boolean }) =>
+  called.isError === true ? called.text?.replace(/^Permission to use \S+ denied by plugin account-rotator: /, '') : undefined
+
+const HELD_AS_TWO = /^The account-rotator mod is connecting Claude in Chrome as Claude account 2 \(two@example\.com\).* End your turn now/
+
 /** Login 1 spent and login 2 with room, both signed in. */
 async function spentOne(w: World): Promise<void> {
   w.keychain['Claude Code-credentials'] = blob('tok-1')
@@ -2195,6 +2223,9 @@ test('as a session opens it visits the extension\'s account, which has room, to 
   const visiting = await mountPane($)
   expect(await visiting.find({ type: 'Text', text: '◌ Connecting Chrome…' })).toBeDefined()
   expect(await visiting.find({ type: 'Text', text: '● in use' })).toBeUndefined()
+  // A move now would have Connect ask as another account, and its way back undo the move: none is offered.
+  expect(await visiting.find({ key: 'use-1' })).toBeUndefined()
+  expect(await visiting.find({ key: 'rotate' })).toBeUndefined()
   await visiting.unmount()
   // The footer's mark on login 2 blinks while the visit's sign-in is not yet seen in use.
   const footer = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'SessionMode', props: { modes: [] } })
@@ -2204,9 +2235,11 @@ test('as a session opens it visits the extension\'s account, which has room, to 
   lines.push((await footer.find(GLYPHS))?.text.split('\n')[0])
   expect(lines.sort()).toEqual([' ⣷ ⣦   60% ', ' ⣷│⣦│  60% '])
   await footer.unmount()
-  const held = await $.tool.check({ tool: 'mcp__claude-in-chrome__navigate', input: { url: 'https://example.com' } })
-  expect(held.decision).toBe('deny')
-  expect(held.reason).toMatch(/^The account-rotator mod is connecting Claude in Chrome as Claude account 2 \(two@example\.com\).* End your turn now/)
+  expect(refusal(await browse($, 'navigate', { url: 'https://example.com' }))).toMatch(HELD_AS_TWO)
+  // Asked by a plugin, not Claude: refused, with nothing to wait for.
+  const asked = await $.tool.check({ tool: 'mcp__claude-in-chrome__navigate', input: { url: 'https://example.com' } })
+  expect(asked.decision).toBe('deny')
+  expect(asked.reason).toBe("Claude in Chrome isn't connected as Claude account 2 (two@example.com) yet: the account-rotator mod is connecting it now, in under a minute.")
   await clock.advance(36_000)
   // A first connection, nothing to reconnect; then back on login 1, which has room. No switch was told: the visit is the band's.
   expect(w.chromeAsked).toEqual([SLOT2])
@@ -2221,7 +2254,7 @@ test('as a session opens it visits the extension\'s account, which has room, to 
   expect((await browse($, 'navigate', { url: 'https://example.com' })).isError).toBeUndefined()
 })
 
-test('as a session opens it leaves a spent extension account be; the first browser call that finds no browser connects there, comes back, and tells Claude to carry on', async ($, on) => {
+test('as a session opens it leaves a spent extension account be; the first browser call waits while the mod connects there, comes back, and tells Claude to carry on', async ($, on) => {
   const w = fresh()
   w.chrome = { extensions: [SLOT2] }
   await spentTwo(w)
@@ -2232,14 +2265,14 @@ test('as a session opens it leaves a spent extension account be; the first brows
   // A prompt sent now goes out as login 1, which has room: the window stays there.
   expect(slots(w)).toEqual([])
   expect(w.chromeAsked).toEqual([])
-  // Claude in Chrome connects as login 1, which no extension answers: the mod visits login 2 now.
+  // A call now would connect Claude in Chrome as login 1: it waits, and the mod visits login 2.
   const called = await browse($, 'navigate', { url: 'https://example.com' })
-  expect(called.isError).toBe(true)
-  expect(called.context?.[0]).toMatch(/^Claude in Chrome connected as Claude account 1 \(one@example\.com\) and found no browser\. The account-rotator mod is now connecting it as Claude account 2 \(two@example\.com\)/)
+  expect(refusal(called)).toMatch(HELD_AS_TWO)
   await clock.settle()
   expect(slots(w)).toEqual([SLOT2])
   await clock.advance(36_000)
-  expect(w.commands).toEqual(['/mcp reconnect claude-in-chrome'])
+  // A first connection: nothing to reconnect.
+  expect(w.commands).toEqual([])
   expect(w.chromeAsked).toEqual([SLOT2])
   expect(slots(w)).toEqual([SLOT2, ''])
   await clock.advance(36_000)
@@ -2247,7 +2280,7 @@ test('as a session opens it leaves a spent extension account be; the first brows
   expect((await browse($, 'navigate', { url: 'https://example.com' })).isError).toBeUndefined()
 })
 
-test('as a session opens it leaves be an extension account no browser answered as last time, while one did as another', async ($, on) => {
+test('as a session opens it leaves be an extension account no browser answered as last time, while one did as another; the first browser call still uses only the account picked, and finding none there, has Claude ask the person', async ($, on) => {
   const w = fresh()
   w.chrome = { extensions: [''] }
   w.keychain['Claude Code-credentials'] = blob('tok-1')
@@ -2259,10 +2292,20 @@ test('as a session opens it leaves be an extension account no browser answered a
   await clock.advance(36_000)
   expect(slots(w)).toEqual([])
   expect(w.chromeAsked).toEqual([])
-  // The extension answers as login 1, the one in use: the first browser call just works.
-  expect((await browse($, 'tabs_context_mcp')).isError).toBeUndefined()
+  // A Chrome answers as login 1, the one in use, but login 2 is the one picked: the call waits while the mod tries there.
+  expect(refusal(await browse($, 'tabs_context_mcp'))).toMatch(HELD_AS_TWO)
   await clock.settle()
-  expect(slots(w)).toEqual([])
+  await clock.advance(36_000)
+  expect(w.chromeAsked).toEqual([SLOT2])
+  expect(w.toasts).toContain(
+    'No Chrome extension answers as Claude account 2 (two@example.com). Open Chrome and check its Claude extension is signed in with that email; if it is, restart Chrome.',
+  )
+  expect(slots(w)).toEqual([SLOT2, ''])
+  await clock.advance(36_000)
+  expect(w.submitted).toEqual([])
+  // Connected as login 2 with no browser there: Claude asks the person, who can pick login 1's Chrome instead.
+  const called = await browse($, 'tabs_context_mcp')
+  expect(called.context?.[0]).toMatch(/^No Chrome extension answers as Claude account 2 \(two@example\.com\).*If it is another account, they press Use for Chrome or Try to connect next to it/)
 })
 
 test('a turn that hits the usage limit while the session visits an extension account it didn\'t know was spent carries on once it is back', async ($, on) => {
@@ -2320,18 +2363,20 @@ test('when the connection drops and comes back as the account in use, the next b
   expect(w.toasts.filter(t => /Something went wrong/.test(t))).toEqual([])
 })
 
-test('a session Claude Code stops from switching, on another account than the extension\'s, can\'t connect Claude in Chrome: Claude and the band give the command that brings the conversation back connected', async ($, on) => {
+test('a session Claude Code stops from switching, on another account than the extension\'s, can\'t connect Claude in Chrome: its browser calls are refused, and Claude and the band give the command that brings the conversation back connected', async ($, on) => {
   const w = fresh()
-  w.chrome = { extensions: [''] }
+  // A Chrome answers as login 2 too: not the one picked, so Claude doesn't use it.
+  w.chrome = { extensions: ['', SLOT2] }
   w.env.CLAUDE_SECURESTORAGE_CONFIG_DIR = SLOT2
   w.refuseEnv = true
   await spentOne(w)
-  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '1' })
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '1', 'chrome-accounts': ['1'] })
   await start($, clock)
   const called = await browse($, 'tabs_context_mcp')
-  expect(called.context?.[0]).toMatch(
+  expect(called.text).toMatch(
     /Tell the user that to use Chrome, they quit Claude Code \(in a background session, with \/stop: \/exit only detaches\) and run `claude --resume session-1` in a terminal/,
   )
+  expect(w.chrome.as).toBeUndefined()
   const band = await mountBand($)
   expect(
     await band.find({
@@ -2343,12 +2388,31 @@ test('a session Claude Code stops from switching, on another account than the ex
   await band.unmount()
   expect(w.envSets).toEqual([])
   expect(w.commands).toEqual([])
-  // Connected after all, the box says why the accounts behind Other accounts can't be tried here.
-  await clock.advance(61_000)
-  w.chrome.as = ''
+  // The box says so too, and offers no press on the extension's account.
+  const pane = await mountPane($)
+  expect(await pane.find({ key: 'chrome-row-1' })).toBeDefined()
+  expect(await pane.find({ key: 'chrome-use-1' })).toBeUndefined()
+  expect(
+    await pane.find({
+      type: 'Text',
+      text: "⚠ This window can't switch to account 1 (one@example.com). Quit (in a background session, /stop: /exit only detaches), then run: claude --resume session-1",
+    }),
+  ).toBeDefined()
+  await pane.unmount()
+})
+
+test('a session Claude Code stops from switching, on the extension\'s account, uses Chrome there, and its box says why the other accounts can\'t be tried here', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: ['', SLOT2] }
+  w.env.CLAUDE_SECURESTORAGE_CONFIG_DIR = SLOT2
+  w.refuseEnv = true
+  await bothRoomy(w)
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '2', 'chrome-accounts': ['2'] })
+  await start($, clock)
+  expect(w.chromeAsked).toEqual([SLOT2])
   expect((await browse($, 'tabs_context_mcp')).isError).toBeUndefined()
   const pane = await mountPane($)
-  expect(await pane.find({ key: 'chrome-use-2' })).toBeUndefined()
+  expect((await pane.find({ key: 'chrome-row-2' }))?.text).toMatch(/● in use$/)
   await pane.press({ key: 'chrome-others' })
   await clock.settle()
   await pane.redraw()
@@ -2569,6 +2633,313 @@ test('list_connected_browsers listing none counts as a dropped connection, and h
   expect(w.commands).toEqual(['/mcp reconnect claude-in-chrome'])
   // Once connected, a list with a browser in it is no drop.
   expect((await browse($, 'list_connected_browsers')).context).toBeUndefined()
+})
+
+test('a window on another account than the extension\'s holds its first browser call, though a Chrome answers there, connects Claude in Chrome as the extension\'s account, and tells Claude to carry on', async ($, on) => {
+  const w = fresh()
+  // Two Chrome profiles: one signed in to each account.
+  w.chrome = { extensions: ['', SLOT2] }
+  await bothRoomy(w)
+  // No browser answered as login 2 last time: the window doesn't visit it as it opens.
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '2', 'chrome-accounts': ['1'] })
+  await start($, clock)
+  await clock.advance(36_000)
+  expect(w.chromeAsked).toEqual([])
+  const called = await browse($, 'navigate', { url: 'https://example.com' })
+  expect(refusal(called)).toMatch(HELD_AS_TWO)
+  await clock.settle()
+  expect(slots(w)).toEqual([SLOT2])
+  await clock.advance(36_000)
+  // A first connection, made as login 2: login 1's Chrome was never reached.
+  expect(w.chromeAsked).toEqual([SLOT2])
+  expect(w.chrome.as).toBe(SLOT2)
+  expect(w.commands).toEqual([])
+  expect(slots(w)).toEqual([SLOT2, ''])
+  await clock.advance(36_000)
+  expect(w.submitted).toEqual(['Claude in Chrome is connected as Claude account 2 (two@example.com). Continue where you left off.'])
+  const after = await browse($, 'navigate', { url: 'https://example.com' })
+  expect(after.isError).toBeUndefined()
+})
+
+test('a browser call made as a window opens waits for the window\'s own Connect, which still ends on the account the session starts on', async ($, on) => {
+  const { w, store } = await threeLogins({ '1': [30, 40, LATER_WEEK], '2': [20, 30, LATER_WEEK], '3': [0, 20, SOON] })
+  w.chrome = { extensions: ['', SLOT2] }
+  const clock = world(on, w, { ...store, 'start-on': 'fresh', 'chrome-account': '2', 'chrome-accounts': ['1', '2'] })
+  // Claude's first browser call comes while the window still checks its accounts.
+  const opening = $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  const called = await browse($, 'navigate', { url: 'https://example.com' })
+  await opening
+  await clock.settle()
+  expect(refusal(called)).toMatch(HELD_AS_TWO)
+  expect(slots(w)).toEqual([SLOT2])
+  await clock.advance(36_000)
+  await clock.advance(36_000)
+  expect(w.chromeAsked).toEqual([SLOT2])
+  expect(slots(w)).toEqual([SLOT2, SLOT3])
+  expect(w.submitted).toEqual(['Claude in Chrome is connected as Claude account 2 (two@example.com). Continue where you left off.'])
+})
+
+test('a reconnect Claude Code doesn\'t run, as after Esc, claims no account: Claude in Chrome stays unclaimed, nothing tells Claude to carry on, and the next browser call connects it', async ($, on) => {
+  const w = fresh()
+  w.shared = {}
+  w.chrome = { extensions: ['', SLOT2] }
+  await bothRoomy(w)
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '1', 'chrome-accounts': ['1', '2'] })
+  await start($, clock)
+  // As it opened: connected on login 1, where the session is.
+  expect(w.chromeAsked).toEqual([''])
+  const pane = await mountPane($)
+  w.chrome.reconnect = 'refused'
+  await pane.press({ key: 'chrome-use-2' })
+  await clock.settle()
+  expect(slots(w)).toEqual([SLOT2])
+  // While it is tried, a browser call is told the account being tried.
+  expect(refusal(await browse($, 'navigate'))).toMatch(HELD_AS_TWO)
+  await clock.advance(36_000)
+  // Claude Code refused the reconnect: nothing was asked over the connection before, and nothing claimed.
+  expect(w.commands).toEqual(['/mcp reconnect claude-in-chrome'])
+  expect(w.chromeAsked).toEqual([''])
+  expect(w.toasts.filter(t => /is connected as/.test(t))).toEqual([])
+  expect(w.toasts).toContain(
+    "Claude in Chrome didn't connect as Claude account 2 (two@example.com): Claude Code didn't run its reconnect, as after you press Esc. Try again.",
+  )
+  expect(slots(w)).toEqual([SLOT2, ''])
+  await clock.advance(36_000)
+  expect(w.submitted).toEqual([])
+  await clock.advance(61_000)
+  await pane.redraw()
+  expect((await pane.find({ key: 'chrome-row-1' }))?.text).not.toMatch(/in use/)
+  expect((await pane.find({ key: 'chrome-row-2' }))?.text).not.toMatch(/in use/)
+  await pane.unmount()
+  // Login 1 is still the extension's account, in every session.
+  expect(w.shared['chrome-account']).toBe('1')
+  // The person sends a message, and Claude's next browser call is held while Claude in Chrome connects as login 1 again.
+  w.chrome.reconnect = undefined
+  const called = await browse($, 'navigate', { url: 'https://example.com' })
+  expect(refusal(called)).toMatch(/^The account-rotator mod is connecting Claude in Chrome as Claude account 1 \(one@example\.com\)/)
+  await clock.settle()
+  await clock.advance(36_000)
+  expect(w.commands).toEqual(['/mcp reconnect claude-in-chrome', '/mcp reconnect claude-in-chrome'])
+  expect(w.chromeAsked).toEqual(['', ''])
+  expect(w.submitted).toEqual(['Claude in Chrome is connected as Claude account 1 (one@example.com). Continue where you left off.'])
+})
+
+test('a reconnect that runs and fails says so and tells Claude nothing; Claude in Chrome is tried once more in the turn, then Claude asks the person, and the next turn tries again', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: [''] }
+  await bothRoomy(w)
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '1', 'chrome-accounts': ['1'] })
+  await start($, clock)
+  expect(w.chromeAsked).toEqual([''])
+  // Chrome closes, and its connection with it; the reconnect that follows fails.
+  w.chrome.extensions = []
+  w.chrome.reconnect = 'failed'
+  const first = await browse($, 'navigate')
+  expect(first.context?.[0]).toMatch(/The account-rotator mod is now reconnecting it/)
+  await clock.settle()
+  await clock.advance(36_000)
+  expect(w.commands).toHaveLength(1)
+  expect(w.toasts).toContain("Claude in Chrome didn't answer as Claude account 1 (one@example.com). Press Connect to try again.")
+  expect(w.toasts.filter(t => /is connected as/.test(t))).toEqual([])
+  await clock.advance(36_000)
+  expect(w.submitted).toEqual([])
+  const pane = await mountPane($)
+  expect((await pane.find({ key: 'chrome-row-1' }))?.text).not.toMatch(/in use/)
+  await pane.unmount()
+  // Not known to be connected as login 1 now: the next call is held, and Connect runs once more.
+  const second = await browse($, 'navigate')
+  expect(refusal(second)).toMatch(/^The account-rotator mod is connecting Claude in Chrome as Claude account 1/)
+  await clock.settle()
+  await clock.advance(36_000)
+  expect(w.commands).toHaveLength(2)
+  // Within the same turn, no third visit: Claude asks the person, and the band offers Connect.
+  const third = await browse($, 'navigate')
+  expect(refusal(third)).toMatch(/^Claude in Chrome isn't connected as Claude account 1 \(one@example\.com\).*Ask the user to press Connect above the prompt/)
+  await clock.settle()
+  await clock.advance(36_000)
+  expect(w.commands).toHaveLength(2)
+  const band = await mountBand($)
+  expect(await band.find({ key: 'chrome-connect-band' })).toBeDefined()
+  await band.unmount()
+  // A turn the mod's own prompt starts is no new try: nobody is at the session to see it fail again.
+  await $.turn.start({ text: CONTINUE, turnId: 'turn-continue' })
+  expect(refusal(await browse($, 'navigate'))).toMatch(/^Claude in Chrome isn't connected as Claude account 1/)
+  await clock.settle()
+  await clock.advance(36_000)
+  expect(w.commands).toHaveLength(2)
+  // A new turn of the person's tries again.
+  w.chrome.extensions = ['']
+  w.chrome.reconnect = undefined
+  await $.turn.start({ text: 'try now', turnId: 'turn-2' })
+  const fourth = await browse($, 'navigate')
+  expect(refusal(fourth)).toMatch(/^The account-rotator mod is connecting Claude in Chrome as Claude account 1/)
+  await clock.settle()
+  await clock.advance(36_000)
+  expect(w.commands).toHaveLength(3)
+  expect(w.toasts).toContain('Claude in Chrome is connected as Claude account 1 (one@example.com).')
+})
+
+test('a Stop leaves no stopped turn to carry on: a Connect that lands after it says so in a toast, and tells Claude nothing', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: [''] }
+  w.env.CLAUDE_SECURESTORAGE_CONFIG_DIR = SLOT2
+  await spentOne(w)
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '1' })
+  await start($, clock)
+  await clock.advance(72_000)
+  expect(slots(w)).toEqual(['', SLOT2])
+  w.chrome.as = SLOT2
+  await browse($, 'navigate')
+  await clock.settle()
+  await $.session.stop({ isTurnRunning: true })
+  await clock.advance(36_000)
+  expect(w.toasts).toContain('Claude in Chrome is connected as Claude account 1 (one@example.com).')
+  await clock.advance(36_000)
+  expect(w.submitted).toEqual([])
+})
+
+test('two Chromes signed in to the extension\'s account answer as one connection: Claude in Chrome is connected, not failed', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: ['', ''] }
+  await bothRoomy(w)
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '1', 'chrome-accounts': ['1'] })
+  await start($, clock)
+  expect(w.chromeAsked).toEqual([''])
+  await clock.advance(61_000)
+  const pane = await mountPane($)
+  expect((await pane.find({ key: 'chrome-row-1' }))?.text).toMatch(/● in use$/)
+  await pane.unmount()
+})
+
+test('a browser call whose Chrome account needs a sign-in is refused with what to do, and the window doesn\'t visit an account it can\'t use', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: ['', SLOT2] }
+  w.keychain['Claude Code-credentials'] = blob('tok-1')
+  w.usage['tok-1'] = [20, 30]
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '2', 'chrome-accounts': ['2'], 'health:2': { kind: 'login-needed', why: 'signed out' } })
+  await start($, clock)
+  await clock.advance(36_000)
+  expect(slots(w)).toEqual([])
+  const called = await browse($, 'navigate')
+  expect(refusal(called)).toMatch(/^Claude in Chrome connects only as Claude account 2 \(two@example\.com\).* needs a sign-in first\. Ask the user to press Sign in above the prompt/)
+  await clock.settle()
+  await clock.advance(36_000)
+  expect(slots(w)).toEqual([])
+  expect(w.chromeAsked).toEqual([])
+  const band = await mountBand($)
+  expect(await band.find({ key: 'sign-in-all' })).toBeDefined()
+  await band.unmount()
+  const pane = await mountPane($)
+  expect(
+    await pane.find({ type: 'Text', text: '⚠ Chrome connects only as account 2 (two@example.com), which needs a sign-in: press Sign in above the prompt.' }),
+  ).toBeDefined()
+  await pane.unmount()
+})
+
+test('a browser call held for the window\'s opening Connect, which finds no browser, isn\'t left waiting unsaid: a toast and the line above the prompt say why', async ($, on) => {
+  const { w, store } = await threeLogins({ '1': [30, 40, LATER_WEEK], '2': [20, 30, LATER_WEEK], '3': [0, 20, SOON] })
+  w.chrome = { extensions: [''] }
+  const clock = world(on, w, { ...store, 'start-on': 'fresh', 'chrome-account': '2', 'chrome-accounts': ['2'] })
+  const opening = $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  const called = await browse($, 'navigate')
+  await opening
+  await clock.settle()
+  expect(refusal(called)).toMatch(HELD_AS_TWO)
+  await clock.advance(36_000)
+  await clock.advance(36_000)
+  expect(w.chromeAsked).toEqual([SLOT2])
+  const none = 'No Chrome extension answers as Claude account 2 (two@example.com). Open Chrome and check its Claude extension is signed in with that email; if it is, restart Chrome.'
+  expect(w.toasts).toContain(none)
+  expect(w.submitted).toEqual([])
+  const band = await mountBand($)
+  expect(
+    await band.find({ type: 'Text', text: '⚠ No Chrome extension answers as account 2 (two@example.com). Open Chrome and check its Claude extension is signed in with that email; if it is, restart Chrome.' }),
+  ).toBeDefined()
+  await band.unmount()
+})
+
+test('browser calls Claude makes together all wait for one Connect', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: ['', SLOT2] }
+  await bothRoomy(w)
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '2', 'chrome-accounts': ['1'] })
+  await start($, clock)
+  await clock.advance(36_000)
+  const [first, second] = await Promise.all([browse($, 'tabs_context_mcp'), browse($, 'navigate', { url: 'https://example.com' })])
+  expect(refusal(first)).toMatch(HELD_AS_TWO)
+  expect(refusal(second)).toMatch(HELD_AS_TWO)
+  await clock.settle()
+  await clock.advance(36_000)
+  expect(slots(w)).toEqual([SLOT2, ''])
+  expect(w.chromeAsked).toEqual([SLOT2])
+  await clock.advance(36_000)
+  expect(w.submitted).toEqual(['Claude in Chrome is connected as Claude account 2 (two@example.com). Continue where you left off.'])
+})
+
+test('a subagent\'s browser call waits too, told to try again in a minute: the message once it\'s connected would reach the main loop, not it', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: ['', SLOT2] }
+  await bothRoomy(w)
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '2', 'chrome-accounts': ['1'] })
+  await start($, clock)
+  await clock.advance(36_000)
+  const called = await browse($, 'navigate', { agentId: 'agent-1' })
+  expect(refusal(called)).toMatch(/^The account-rotator mod is connecting Claude in Chrome as Claude account 2 \(two@example\.com\).* Wait a minute, then make the browser call again\.$/)
+  await clock.settle()
+  await clock.advance(72_000)
+  expect(w.chromeAsked).toEqual([SLOT2])
+  expect(w.submitted).toEqual([])
+  expect((await browse($, 'navigate', { agentId: 'agent-1' })).isError).toBeUndefined()
+})
+
+test('a plugin asking about a browser call in a window not connected as the extension\'s account is told so, and starts no visit', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: ['', SLOT2] }
+  await bothRoomy(w)
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '2', 'chrome-accounts': ['1'] })
+  await start($, clock)
+  await clock.advance(36_000)
+  const asked = await $.tool.check({ tool: 'mcp__claude-in-chrome__navigate', input: {} })
+  expect(asked.decision).toBe('deny')
+  expect(asked.reason).toBe("Claude in Chrome isn't connected as Claude account 2 (two@example.com) in this session yet: the account-rotator mod connects it at Claude's next browser call.")
+  await clock.advance(36_000)
+  expect(slots(w)).toEqual([])
+  expect(w.submitted).toEqual([])
+})
+
+test('Use now pressed on a pane drawn before Connect began waits it out: the visit isn\'t moved, nor the press undone', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: ['', SLOT2] }
+  await bothRoomy(w)
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '2', 'chrome-accounts': ['1'] })
+  await start($, clock)
+  await clock.advance(36_000)
+  const pane = await mountPane($)
+  expect(await pane.find({ key: 'use-2' })).toBeDefined()
+  // Claude's browser call has Connect run; the pane is as drawn before.
+  await browse($, 'navigate')
+  await pane.press({ key: 'use-2' })
+  await clock.settle()
+  expect(w.toasts).toContain('Claude in Chrome is connecting, which takes under a minute: press again once it is done.')
+  await clock.advance(36_000)
+  await clock.advance(36_000)
+  // One visit, there and back: the press moved nothing.
+  expect(slots(w)).toEqual([SLOT2, ''])
+  await pane.unmount()
+})
+
+test('a Stop at the prompt, with no turn running, leaves Claude waiting on Chrome to carry on once it\'s connected', async ($, on) => {
+  const w = fresh()
+  w.chrome = { extensions: ['', SLOT2] }
+  await bothRoomy(w)
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '2', 'chrome-accounts': ['1'] })
+  await start($, clock)
+  await clock.advance(36_000)
+  expect(refusal(await browse($, 'navigate'))).toMatch(HELD_AS_TWO)
+  await clock.settle()
+  await $.session.stop({ isTurnRunning: false })
+  await clock.advance(72_000)
+  expect(w.submitted).toEqual(['Claude in Chrome is connected as Claude account 2 (two@example.com). Continue where you left off.'])
 })
 
 // Fable has a week of its own inside the account's week: Fable use counts toward both, other models toward the week alone.

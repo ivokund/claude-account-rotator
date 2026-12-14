@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine, MockClock } from 'claude-code/testing'
 import type { On, ProcessRunResult, SessionRateLimit, ToolCallArgs } from 'claude-code'
 
-import { CONTINUE, DEFAULT_FOOTER, credentialFrom, keychainItem, roomColor } from './model'
+import { CONTINUE, CONTINUE_OWNER, DEFAULT_FOOTER, credentialFrom, keychainItem, roomColor } from './model'
 
 const NOW = Date.parse('2026-10-12T10:00:00Z')
 const HOUR = 3600_000
@@ -42,8 +42,19 @@ type World = {
   /** Ids of the panes open now. */
   panes: string[]
   toasts: string[]
-  /** The session's environment beyond USER and HOME. */
+  /** The notifications sent, as `$.ui.notify` takes them. */
+  notified: string[]
+  /** The session's environment beyond USER, HOME and CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG. */
   env: Record<string, string>
+  /**
+   * Claude Code asks before the conversation goes on as another account, as
+   * CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG isn't set: by default it is, as the
+   * README has it set. `version`: Claude Code's, 2.1.346 unless given.
+   */
+  asksAccount?: boolean
+  version?: string
+  /** Claude Code's settings, merged, as `$.settings.read()` answers them now. */
+  settings?: Record<string, unknown>
   /** Claude Code's security policy refuses every switch, as in a session on a Team seat. */
   refuseEnv?: boolean
   /** A switch fails for a reason of its own, not the policy's. */
@@ -144,7 +155,7 @@ function world(on: On, w: World, store: Record<string, unknown>): MockClock {
     })
     on('store.keys', () => ({ value: Object.keys(shared) }))
   }
-  const env: Record<string, string> = { USER: 'tester', HOME, ...w.env }
+  const env: Record<string, string> = { USER: 'tester', HOME, ...(w.asksAccount === true ? {} : { CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: '1' }), ...w.env }
   let slot = w.env.CLAUDE_SECURESTORAGE_CONFIG_DIR ?? ''
   // The slot read back is the one last set: a switch shows in the session's environment at once.
   on('env.get', (_$, e) => ({ value: e.name === 'CLAUDE_SECURESTORAGE_CONFIG_DIR' ? slot || undefined : env[e.name] }))
@@ -276,6 +287,11 @@ function world(on: On, w: World, store: Record<string, unknown>): MockClock {
   on('classic.SessionStart', () => ({}))
   on('session.id', () => ({ value: w.sessionId ?? 'session-1' }))
   on('session.model', () => ({ value: w.model ?? 'claude-opus-5-5' }))
+  on('session.version', () => {
+    const version = w.version ?? '2.1.346'
+    return { value: { version, base: version } }
+  })
+  on('settings.read', () => ({ value: w.settings ?? {} }))
   on('tool.check', () => ({ decision: 'allow' as const }))
   on('session.usage', () => ({ value: { startedAt: NOW, context: { window: 200_000 }, rateLimits: w.limits } }))
   on('session.measure', (_$, e) => ({ changed: e.changed }))
@@ -286,7 +302,10 @@ function world(on: On, w: World, store: Record<string, unknown>): MockClock {
     return { value: undefined }
   })
   on('ui.log', () => ({ value: undefined }))
-  on('ui.notify', () => ({ value: { isSent: true, channel: 'iterm2' } }))
+  on('ui.notify', (_$, e) => {
+    w.notified.push(e.text)
+    return { value: { isSent: true, channel: 'iterm2' } }
+  })
   on('ui.open', (_$, e) => {
     if (!w.panes.includes(e.id)) w.panes.push(e.id)
     return { value: { isPlaced: true } }
@@ -319,6 +338,7 @@ const fresh = (system: World['system'] = 'macOS'): World => ({
   limits: [],
   panes: [],
   toasts: [],
+  notified: [],
   env: {},
   chromeAsked: [],
   commands: [],
@@ -3197,8 +3217,10 @@ test('with a fresh 5-hour window picked, a new session moves where one hasn\'t s
   await clock.advance(36_000)
   expect(w.toasts.filter(t => /^Switched to/.test(t))).toEqual([expect.stringMatching(/^Switched to Claude account 2 .*: its 5-hour window hadn't started\.$/)])
   const pane = await mountPane($)
-  expect(await pane.find({ text: /New sessions start on an account whose 5-hour window hasn't started, the one whose week resets soonest\./ })).toBeDefined()
-  expect(await pane.find({ text: /New sessions start on an account with a fresh 5-hour window, or on it when none has one\./ })).toBeDefined()
+  // Said once, in Claude Code's login's line, not again in the rotation's.
+  expect((await pane.findAll({ text: /New sessions start on an account whose 5-hour window hasn't started/ })).filter(e => e.type === 'Text').map(e => e.text)).toEqual([
+    expect.stringMatching(/^Claude Code's login: account 1 .*New sessions start on an account whose 5-hour window hasn't started, the one whose week resets soonest, or on it when none has one\./),
+  ])
   await pane.unmount()
 })
 
@@ -3687,4 +3709,257 @@ test('a start that runs while a switch is made shows the account the session end
   const two = (await pane.find({ key: 'account-2' }))?.text
   await pane.unmount()
   expect({ slots: slots(w), oneInUse: /● in use/.test(one ?? ''), twoInUse: /● in use/.test(two ?? '') }).toEqual({ slots: [SLOT2], oneInUse: false, twoInUse: true })
+})
+
+// Claude Code's account question: from 2.1.339 on, Claude Code can ask the person before a conversation goes on as
+// another account than the one it started on, unless CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG was on as it started. It
+// sends nothing ("This session belongs to another account"), and at the next message asks, Exit Claude Code first.
+
+/** Claude Code's StopFailure as it sends nothing, asking before the conversation goes on as the account in use. */
+const OWNER_REFUSAL = {
+  error: 'invalid_request',
+  last_assistant_message: 'This session belongs to another account, so nothing was sent. Send a message to choose which account to use.',
+} as const
+
+/** What a window where Claude Code can ask says above the prompt, and as a toast as it opens: one short sentence, and the README's section on it. */
+const MAY_ASK_TEXT = 'Account rotator can\'t switch accounts automatically until CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 is set.'
+const MAY_ASK = `${MAY_ASK_TEXT} See https://github.com/ivokund/claude-account-rotator#claude-codes-account-question`
+
+test('without CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG, on Claude Code 2.1.339 or later, a window says in one short line that the rotation needs it, the pane says how, and the rotation still tries', async ($, on) => {
+  const w = fresh()
+  w.asksAccount = true
+  await spentOne(w)
+  const clock = world(on, w, TWO_LOGINS)
+  await start($, clock)
+  expect(w.toasts.filter(t => t === MAY_ASK)).toHaveLength(1)
+  expect(w.notified).toEqual([])
+  // Claude Code may not ask here: its rollout turns the question on account by account.
+  expect(slots(w)).toEqual([SLOT2])
+  const band = await mountBand($)
+  expect(await band.find({ type: 'Text', text: `⚠ ${MAY_ASK}` })).toBeDefined()
+  await band.unmount()
+  const footer = await mountFooter($)
+  expect((await footer.find({ type: 'Text', text: '⚠' }))?.props).toMatchObject({ color: 'warning' })
+  await footer.press({ key: 'switch-asks' })
+  await clock.settle()
+  expect(w.panes).toEqual(['claude-accounts'])
+  await footer.unmount()
+  // The pane's box: the problem in a sentence, the README's section, the line to add and where, and the restart.
+  const pane = await mountPane($)
+  expect(await pane.find({ type: 'Text', text: ' ⚠ Account switching ' })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: "Since 2.1.339, Claude Code asks before a conversation goes on as another account, and sends nothing until you answer, so the rotation can't switch accounts automatically." })).toBeDefined()
+  expect((await pane.find({ type: 'Link' }))?.props).toMatchObject({ href: 'https://github.com/ivokund/claude-account-rotator#claude-codes-account-question' })
+  expect(await pane.find({ type: 'Text', text: 'To fix it, add this line under "env" in ~/.claude/settings.json:' })).toBeDefined()
+  expect((await pane.findAll({ type: 'Code' })).map(c => c.props.source)).toEqual(['"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"', 'claude --resume session-1'])
+  // The rotation still tries: its rule stands under the box.
+  expect(await pane.find({ type: 'Text', text: /^Once the account in use has 10% of its 5-hour window/ })).toBeDefined()
+  await pane.unmount()
+})
+
+test('with the variable in the settings since the window started, the line above the prompt says a restart is all that\'s left, from the next minute on', async ($, on) => {
+  const w = fresh()
+  w.asksAccount = true
+  await bothRoomy(w)
+  const clock = world(on, w, TWO_LOGINS)
+  await start($, clock)
+  w.settings = { env: { CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: '1' } }
+  await clock.advance(61_000)
+  const band = await mountBand($)
+  expect(
+    await band.find({
+      type: 'Text',
+      text: '⚠ Account rotator can\'t switch accounts automatically in this window until it restarts (quit, then claude --resume session-1). See https://github.com/ivokund/claude-account-rotator#claude-codes-account-question',
+    }),
+  ).toBeDefined()
+  await band.unmount()
+  const pane = await mountPane($)
+  expect(await pane.find({ type: 'Text', text: 'Your settings have CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG now.' })).toBeDefined()
+  expect((await pane.findAll({ type: 'Code' })).map(c => c.props.source)).toEqual(['claude --resume session-1'])
+  await pane.unmount()
+})
+
+test('with CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG on as Claude Code reads its switches (true counts), the window rotates and says nothing of the question', async ($, on) => {
+  const w = fresh()
+  w.asksAccount = true
+  w.env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG = 'true'
+  await spentOne(w)
+  const clock = world(on, w, TWO_LOGINS)
+  await start($, clock)
+  expect(slots(w)).toEqual([SLOT2])
+  expect(w.toasts.filter(t => /CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG/.test(t))).toEqual([])
+  const footer = await mountFooter($)
+  expect(await footer.find({ key: 'switch-asks' })).toBeUndefined()
+  await footer.unmount()
+})
+
+test('a value Claude Code doesn\'t read as on, as 0, leaves the question on', async ($, on) => {
+  const w = fresh()
+  w.asksAccount = true
+  w.env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG = '0'
+  await bothRoomy(w)
+  const clock = world(on, w, TWO_LOGINS)
+  await start($, clock)
+  expect(w.toasts.filter(t => t === MAY_ASK)).toHaveLength(1)
+})
+
+test('Claude Code before 2.1.339 doesn\'t ask: the window rotates and says nothing of the question', async ($, on) => {
+  const w = fresh()
+  w.asksAccount = true
+  w.version = '2.1.338'
+  await spentOne(w)
+  const clock = world(on, w, TWO_LOGINS)
+  await start($, clock)
+  expect(slots(w)).toEqual([SLOT2])
+  expect(w.toasts.filter(t => /CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG/.test(t))).toEqual([])
+})
+
+test('a session with nobody at it, as claude -p, rotates and says nothing of the question', async ($, on) => {
+  const w = fresh()
+  w.asksAccount = true
+  await spentOne(w)
+  const clock = world(on, w, TWO_LOGINS)
+  await startHeadless($, clock)
+  expect(slots(w)).toEqual([SLOT2])
+  expect(w.toasts.filter(t => /CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG/.test(t))).toEqual([])
+})
+
+test('where Claude Code sends nothing after a switch the rotation made, the window goes back and Claude carries on once that lands; the rotation leaves that window be after, and says so once it runs out', async ($, on) => {
+  const w = fresh()
+  w.asksAccount = true
+  await spentOne(w)
+  const clock = world(on, w, TWO_LOGINS)
+  await start($, clock)
+  expect(slots(w)).toEqual([SLOT2])
+  await clock.advance(36_000)
+  await request($, clock)
+  await $.classic.StopFailure(OWNER_REFUSAL)
+  await clock.settle()
+  expect(slots(w)).toEqual([SLOT2, ''])
+  const back =
+    'Account rotator: Claude Code sent nothing as account 2, as it asks first, so this window is back on account 1 and Claude carries on in about 30 seconds. The rotation won\'t switch it again.'
+  expect(w.toasts.filter(t => t === back)).toHaveLength(1)
+  expect(w.notified.filter(t => t === back)).toHaveLength(1)
+  // A subagent's request made before the move back lands is refused too: that only waits.
+  await clock.advance(5_000)
+  await $.classic.StopFailure(OWNER_REFUSAL)
+  await clock.settle()
+  expect(slots(w)).toEqual([SLOT2, ''])
+  expect(w.submitted).toEqual([])
+  await clock.advance(31_000)
+  expect(w.submitted).toEqual([CONTINUE_OWNER])
+  // Claude's carrying on isn't the person's: account 1, spent, stays in use, said once.
+  await $.turn.start({ turnId: 'turn-2', text: CONTINUE_OWNER })
+  await clock.advance(21 * 60_000)
+  expect(slots(w)).toEqual([SLOT2, ''])
+  const stuck = 'Account rotator: account 1 is out of usage, and Claude Code asks before this conversation goes on as another. Use now next to account 2 and send a message, then pick "Copy to … and continue".'
+  expect(w.toasts.filter(t => t === stuck)).toHaveLength(1)
+  expect(w.notified.filter(t => t === stuck)).toHaveLength(1)
+  const band = await mountBand($)
+  expect(await band.find({ type: 'Text', text: `⚠ ${stuck}` })).toBeDefined()
+  await band.unmount()
+  // The box says it asked, and how Use now still moves it; the rotation's rule, which no longer holds here, is gone.
+  const pane = await mountPane($)
+  expect(await pane.find({ type: 'Text', text: 'Claude Code asked before this conversation went on as another account, so the rotation leaves this window where it is.' })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: 'Use now still moves it: send a message, then pick "Copy to … and continue".' })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /^Once the account in use has/ })).toBeUndefined()
+  await pane.unmount()
+})
+
+test('where Claude Code asks though the variable was on as it started, the window goes back the same, and says nothing to set', async ($, on) => {
+  const w = fresh()
+  await spentOne(w)
+  const clock = world(on, w, TWO_LOGINS)
+  await start($, clock)
+  await clock.advance(36_000)
+  await request($, clock)
+  await $.classic.StopFailure(OWNER_REFUSAL)
+  await clock.settle()
+  expect(slots(w)).toEqual([SLOT2, ''])
+  await clock.advance(36_000)
+  expect(w.submitted).toEqual([CONTINUE_OWNER])
+  const pane = await mountPane($)
+  expect(await pane.find({ type: 'Text', text: /^Claude Code asked before this conversation went on as another account, though CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG was set as it started/ })).toBeDefined()
+  expect(await pane.findAll({ type: 'Code' })).toEqual([])
+  await pane.unmount()
+})
+
+test('where Claude Code can ask, Start on a fresh 5-hour window still moves a new window, before its first message', async ($, on) => {
+  const { w, store } = await threeLogins({ '1': [30, 40, LATER_WEEK], '2': [0, 10, SOON], '3': [0, 20, LATER_WEEK] })
+  w.asksAccount = true
+  const clock = world(on, w, { ...store, 'start-on': 'fresh' })
+  await start($, clock)
+  expect(slots(w)).toEqual([SLOT2])
+})
+
+test('where Claude Code can ask, Use now moves the window and says which answer goes on; the turn Claude Code sends nothing for leaves it there', async ($, on) => {
+  const w = fresh()
+  w.asksAccount = true
+  await bothRoomy(w)
+  const clock = world(on, w, TWO_LOGINS)
+  await start($, clock)
+  const pane = await mountPane($)
+  await pane.press({ key: 'use-2' })
+  await clock.settle()
+  await pane.unmount()
+  expect(slots(w)).toEqual([SLOT2])
+  const picked = 'Account rotator: if Claude Code asks at your next message, "Copy to … and continue" goes on as account 2. Exit Claude Code, its first answer, and Esc close the window.'
+  expect(w.toasts.filter(t => t === picked)).toHaveLength(1)
+  await clock.advance(36_000)
+  await $.classic.StopFailure(OWNER_REFUSAL)
+  await clock.settle()
+  await clock.advance(36_000)
+  expect(slots(w)).toEqual([SLOT2])
+  expect(w.submitted).toEqual([])
+  expect(w.toasts.filter(t => /sent nothing/.test(t))).toEqual([])
+})
+
+test('a turn Claude Code sends nothing for after Use now, though the variable is on and the switch was seen to land, leaves the pick where it is and says what to pick', async ($, on) => {
+  const w = fresh()
+  await bothRoomy(w)
+  w.owners = { 'tok-1': 'one@example.com', 'tok-2': 'two@example.com' }
+  const clock = world(on, w, TWO_LOGINS)
+  await start($, clock)
+  const pane = await mountPane($)
+  await pane.press({ key: 'use-2' })
+  await clock.settle()
+  await pane.unmount()
+  expect(slots(w)).toEqual([SLOT2])
+  // Claude Code is seen sending account 2's sign-in: the switch has landed, and nothing is pending any more.
+  await clock.advance(36_000)
+  await request($, clock)
+  await $.session.measure({ context: { window: 200_000 }, rateLimits: [{ kind: 'five_hour', percentUsed: 11, resetsAt: '2026-10-12T12:00:00Z' }], changed: ['rateLimits'] })
+  await clock.settle()
+  expect(w.toasts).toContainEqual(expect.stringMatching(/^Switched to Claude account 2/))
+  await $.classic.StopFailure(OWNER_REFUSAL)
+  await clock.settle()
+  await clock.advance(36_000)
+  expect(slots(w)).toEqual([SLOT2])
+  expect(w.submitted).toEqual([])
+  expect(w.toasts).toContainEqual(
+    'Account rotator: Claude Code sent nothing as account 2, as it asks first. At your next message, "Copy to … and continue" goes on as account 2. Exit Claude Code, its first answer, and Esc close the window.',
+  )
+})
+
+test('in a window where Claude Code asked, a browser call off the Chrome extension\'s account says how to have it connected, and nothing moves', async ($, on) => {
+  const w = fresh()
+  w.asksAccount = true
+  w.chrome = { extensions: [SLOT2] }
+  // Account 2 spent, as another session read it: the window doesn't visit it as it opens.
+  await spentTwo(w)
+  const spent = { fiveHour: { pct: 100, resetsAt: '2026-10-12T12:00:00Z' }, sevenDay: { pct: 30, resetsAt: '2026-10-18T03:00:00Z' }, at: NOW - 60_000 }
+  const clock = world(on, w, { ...TWO_LOGINS, 'chrome-account': '2', 'chrome-accounts': ['2'], 'reading:2': spent, 'health:2': { kind: 'ok' } })
+  await start($, clock)
+  await clock.advance(36_000)
+  expect(w.chromeAsked).toEqual([])
+  await $.classic.StopFailure(OWNER_REFUSAL)
+  await clock.settle()
+  const called = await browse($, 'tabs_context_mcp')
+  expect(refusal(called) ?? called.text).toMatch(
+    /Claude Code asks the user before this conversation goes on as another account\. Tell the user: To let the rotation switch this window, add "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1" under "env" in ~\/\.claude\/settings\.json, then quit .*, then run: claude --resume session-1\. That brings this conversation back with Chrome connected\./,
+  )
+  expect(slots(w)).toEqual([])
+  const pane = await mountPane($)
+  expect(await pane.find({ key: 'chrome-use-2' })).toBeUndefined()
+  expect(await pane.find({ type: 'Text', text: "⚠ The mod doesn't move this window to account 2 (two@example.com): Claude Code asks first, as the box at the top says." })).toBeDefined()
+  await pane.unmount()
 })

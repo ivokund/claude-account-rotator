@@ -12,6 +12,8 @@ A [Claude Code](https://code.claude.com) mod for people with more than one Claud
 /plugin install account-rotator --marketplace ivokund/claude-account-rotator
 ```
 
+**For switching to work, set `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1`**, in your Claude Code settings or your shell: see [Claude Code's account question](#claude-codes-account-question).
+
 **Turn on auto-update**, or you stay on the version you installed: in `/plugin`, open **Marketplaces**, pick **claude-account-rotator** and choose **Enable auto-update**. Claude Code then updates the mod each time it starts. It is off by default for every marketplace but Anthropic's own.
 
 Then click the usage in the footer, press **+ Add an account** and approve the sign-in in your browser. The account you are signed in with now is account 1.
@@ -50,12 +52,23 @@ Click it for the panel: each account's usage and reset times, **Sign in**, **Use
 
 - macOS, where Claude Code keeps sign-ins in the keychain, or Linux or Windows, where it keeps them in files.
 - Claude Code 2.1.299 or later, in its fullscreen renderer (`/tui fullscreen`), the only one that passes clicks on: the panel opens with a click.
+- For switching on Claude Code 2.1.339 or later, `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1`: see [Claude Code's account question](#claude-codes-account-question).
 - Any Mac terminal: Terminal.app, iTerm2, Ghostty, Warp, VS Code; on Linux, one with mouse reporting. In iTerm2 the profile's *Enable mouse reporting* must be on, in tmux `set -g mouse on`, and iTerm2's `tmux -CC` mode can't run fullscreen.
 - Claude subscription accounts (tested with Max and Team seats). For sessions that switch, keep your `/login` a personal account, Pro or Max: see [Team and Enterprise accounts](#team-and-enterprise-accounts).
 
 Claude Code's own "You've used N% of your session limit" warning can still show for a minute after a switch: the switch lands within about 35 seconds, and warnings Claude Code queued before it still play. No mod can hide it.
 
 Mods are early access in Claude Code, and this one relies on internals a release can change: where sign-ins are stored, and the usage endpoint behind `/usage`.
+
+## Claude Code's account question
+
+Since 2.1.339, Claude Code asks before a conversation goes on as another account than the one it started on: it sends nothing until you answer, and its first answer, **Exit Claude Code**, closes the window. Every switch the mod makes is such a move, so a session left to work alone stops there. To fix it, add this line under `"env"` in `~/.claude/settings.json` (or `settings.json` in your `CLAUDE_CONFIG_DIR`):
+
+```json
+"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"
+```
+
+Then restart open windows: quit, then run `claude --resume <id>`, as Claude Code reads it only as it starts. `export CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` in your shell's startup file works too. Saving `settings.json` also stops switching in windows on a Team or Enterprise seat until they restart. Without it, the mod warns above the prompt and still tries: where Claude Code asks, it moves that window back and leaves it there.
 
 ## Team and Enterprise accounts
 

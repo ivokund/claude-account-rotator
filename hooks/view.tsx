@@ -9,6 +9,11 @@ import {
   availableNow,
   blockedAdvice,
   canConnectChrome,
+  canMove,
+  DIALOG_README,
+  DIALOG_VARIABLE,
+  dialogProblem,
+  dialogText,
   isChromeSignedOut,
   glyph,
   hasReset,
@@ -20,6 +25,7 @@ import {
   planText,
   readingAge,
   restartSteps,
+  resumeCommand,
   roomColor,
   roomLeft,
   shown,
@@ -28,7 +34,7 @@ import {
   viewScope,
 } from './model'
 
-export type Ui = Pick<Elements[RenderSurface], 'Box' | 'Text' | 'Button'>
+export type Ui = Pick<Elements[RenderSurface], 'Box' | 'Text' | 'Button' | 'Link' | 'Code'>
 
 export type Actions = {
   togglePane: () => void
@@ -234,11 +240,17 @@ export function Footer(ui: Ui, view: View, modes: readonly string[], now: number
             ))}
           </Box>
         )}
-        {/* Switching is blocked: a press opens the pane, whose first line says why. */}
-        {view.isSwitchBlocked && (
+        {/* Switching is blocked, or Claude Code would ask first: a press opens the pane, whose first line says why. */}
+        {view.isSwitchBlocked ? (
           <Button key="switch-blocked" label="Switching blocked" plain onPress={act.togglePane}>
             <Text color="warning">⚠</Text>
           </Button>
+        ) : (
+          view.accountDialog !== undefined && (
+            <Button key="switch-asks" label={view.accountDialog.isAsked ? 'Switching off: Claude Code asks first' : 'Claude Code may ask before switching'} plain onPress={act.togglePane}>
+              <Text color="warning">⚠</Text>
+            </Button>
+          )
         )}
         {/* A scope of its own: the glyphs light only while the pointer is on them, as the control inverts. */}
         <Box key="accounts-glyphs">
@@ -387,7 +399,10 @@ function chromeProblem(view: View): string | undefined {
   if (link?.as === own) {
     return `No Chrome extension answers as ${named(view, own)}. Open Chrome and check its Claude extension is signed in with that email; if it is, restart Chrome.`
   }
-  if (!canConnectChrome(view)) return `This window can't switch to ${named(view, own)}. ${restartSteps(view)}`
+  if (!canConnectChrome(view)) {
+    if (view.isSwitchBlocked) return `This window can't switch to ${named(view, own)}. ${restartSteps(view)}`
+    return `The mod doesn't move this window to ${named(view, own)}: Claude Code asks first, as the box at the top says.`
+  }
   return undefined
 }
 
@@ -401,7 +416,7 @@ function chromeRow(ui: Ui, view: View, a: Account, act: Actions) {
   const isConnecting = view.chromeConnecting === a.id
   // A connection whose account isn't known is no account's.
   const isInUse = !isConnecting && link?.isPaired === true && link.as === a.id
-  const canTry = view.chromeConnecting === undefined && (!view.isSwitchBlocked || view.activeId === a.id)
+  const canTry = view.chromeConnecting === undefined && (canMove(view) || view.activeId === a.id)
   const isAnswered = view.chromeAccountIds?.includes(a.id) === true
   const end = isConnecting ? (
     <Text color="warning">◌ Connecting Chrome…</Text>
@@ -445,9 +460,11 @@ function ChromeSettings(ui: Ui, view: View, act: Actions) {
   const shownOthers = view.isChromeOthersShown ? others : []
   const listed = found.length === 0 ? view.accounts : [...found, ...shownOthers]
   // A window that can't switch accounts has a press on its own account only: it says why, once.
-  const isStuck = view.isSwitchBlocked === true && listed.some(a => a.id !== view.activeId)
-  const problem =
-    chromeProblem(view) ?? (isStuck ? `This window can't switch accounts, so Chrome can't move to another one here. ${restartSteps(view)}` : undefined)
+  const isStuck = !canMove(view) && listed.some(a => a.id !== view.activeId)
+  const stuck = view.isSwitchBlocked
+    ? `This window can't switch accounts, so Chrome can't move to another one here. ${restartSteps(view)}`
+    : "The mod doesn't move this window to another account, as Claude Code asks first, so Chrome can't move either."
+  const problem = chromeProblem(view) ?? (isStuck ? stuck : undefined)
   return section(ui, 'chrome', 'Chrome', [
     found.length === 0 ? (
       <Text key="chrome-intro" dimColor>No Chrome extension found yet. Which account is yours signed in to?</Text>
@@ -532,7 +549,7 @@ export function Band(ui: Ui, view: View, now: number, act: Actions) {
   }
   const chrome = ChromeBand(ui, view, act)
   if (chrome !== undefined) return chrome
-  const stuck = stuckText(view, now)
+  const stuck = stuckText(view, now) ?? (view.accountDialog === undefined ? undefined : dialogText(view))
   if (stuck !== undefined) return <Text color="warning">{`⚠ ${stuck}`}</Text>
   const scope = viewScope(view)
   const spent = view.accounts.every(a => isSpent(view.readings[a.id], now, scope))
@@ -707,9 +724,8 @@ const RULE_TARGETS: Record<Exclude<RotateTo, 'off'>, string> = {
  * or what is used), and where to; for a session on a model with a week of its
  * own, that week too.
  */
-function rule(fill: Fill, rotateTo: RotateTo, scope: string | undefined, startOn: StartOn): string {
-  const start = startOn === 'fresh' ? " New sessions start on an account whose 5-hour window hasn't started, the one whose week resets soonest." : ''
-  if (rotateTo === 'off') return `Rotation is disabled: the session stays on the account in use until you pick another.${start}`
+function rule(fill: Fill, rotateTo: RotateTo, scope: string | undefined): string {
+  if (rotateTo === 'off') return 'Rotation is disabled: the session stays on the account in use until you pick another.'
   const model =
     scope === undefined
       ? ''
@@ -720,7 +736,57 @@ function rule(fill: Fill, rotateTo: RotateTo, scope: string | undefined, startOn
     fill === 'left'
       ? `Once the account in use has ${100 - LEAVE_FIVE_HOUR}% of its 5-hour window or ${100 - LEAVE_SEVEN_DAY}% of its week${model} left`
       : `Once the account in use has used ${LEAVE_FIVE_HOUR}% of its 5-hour window or ${LEAVE_SEVEN_DAY}% of its week${model}`
-  return `${when}, moves to ${RULE_TARGETS[rotateTo]}.${start}`
+  return `${when}, moves to ${RULE_TARGETS[rotateTo]}.`
+}
+
+/**
+ * The pane's first box while Claude Code can ask before this window's
+ * conversation goes on as another account, or did: the problem in a sentence,
+ * the README's section on why, and what to do: the line to add to the
+ * settings file, then a restart. Use now, where Claude Code asked.
+ */
+function DialogBox(ui: Ui, view: View) {
+  const { Box, Text, Link, Code } = ui
+  const dialog = view.accountDialog
+  if (dialog === undefined || view.isSwitchBlocked === true) return undefined
+  const restart = [
+    <Text key="dialog-restart">Then restart this window: quit (in a background session, /stop), then run:</Text>,
+    <Code key="dialog-resume" source={resumeCommand(view)} language="sh" />,
+  ]
+  const fix =
+    dialog.fix === 'add'
+      ? [
+          <Text key="dialog-add">{`To fix it, add this line under "env" in ${dialog.settingsFile}:`}</Text>,
+          <Code key="dialog-line" source={`"${DIALOG_VARIABLE}": "1"`} language="json" />,
+          ...restart,
+        ]
+      : dialog.fix === 'restart'
+        ? [<Text key="dialog-set">{`Your settings have ${DIALOG_VARIABLE} now.`}</Text>, ...restart]
+        : []
+  return (
+    <Box key="account-dialog" flexDirection="column">
+      <Box flexDirection="column" borderStyle="round" borderColor="warning" paddingX={1}>
+        <Text>{dialogProblem(view)}</Text>
+        <Box key="dialog-why" flexDirection="row" flexWrap="wrap" columnGap={1}>
+          <Text dimColor>Why, and other ways to set it:</Text>
+          <Link href={DIALOG_README} />
+        </Box>
+        {fix.length > 0 && (
+          <Box key="dialog-fix" flexDirection="column" marginTop={1}>
+            {fix}
+          </Box>
+        )}
+        {dialog.isAsked === true && (
+          <Box key="dialog-use" marginTop={1}>
+            <Text dimColor>Use now still moves it: send a message, then pick "Copy to … and continue".</Text>
+          </Box>
+        )}
+      </Box>
+      <Box position="absolute" top={0} left={2}>
+        <Text bold color="warning"> ⚠ Account switching </Text>
+      </Box>
+    </Box>
+  )
 }
 
 /** The pane's first line while Claude Code's security policy refuses every switch. */
@@ -746,7 +812,7 @@ function LoginLine({ Text }: Ui, view: View) {
     isSeat
       ? "New sessions start on it, and can't switch accounts: /login with your personal (Pro or Max) account in a session on it, then restart Claude."
       : view.startOn === 'fresh'
-        ? 'New sessions start on an account with a fresh 5-hour window, or on it when none has one.'
+        ? "New sessions start on an account whose 5-hour window hasn't started, the one whose week resets soonest, or on it when none has one."
         : 'New sessions start on it.',
     ...(view.activeId === normal.id ? [] : [`/login in this session signs in account ${view.activeId} instead.`]),
   ]
@@ -784,7 +850,12 @@ export function Pane(ui: Ui, view: View, now: number, act: Actions) {
   ]
   return (
     <Box flexDirection="column" rowGap={1}>
-      {view.isSwitchBlocked ? <Text color="warning">{blockedRule(view)}</Text> : <Text dimColor>{rule(view.footer.fill, view.rotateTo, viewScope(view), view.startOn)}</Text>}
+      {DialogBox(ui, view)}
+      {view.isSwitchBlocked ? (
+        <Text color="warning">{blockedRule(view)}</Text>
+      ) : (
+        view.accountDialog?.isAsked !== true && <Text dimColor>{rule(view.footer.fill, view.rotateTo, viewScope(view))}</Text>
+      )}
       {LoginLine(ui, view)}
       {section(ui, 'accounts', 'Accounts', accounts)}
       {(view.hasChrome === true || view.chromeAccountId !== undefined || (view.chromeAccountIds?.length ?? 0) > 0) && ChromeSettings(ui, view, act)}

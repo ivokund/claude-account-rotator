@@ -129,6 +129,19 @@ export type View = {
   startOn: StartOn
   /** This window only: Claude Code's security default refuses switching, as on a Team or Enterprise account. */
   isSwitchBlocked?: boolean
+  /** This window only: CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG was on as it started, so Claude Code doesn't ask before its conversation goes on as another account. */
+  isDialogOff?: boolean
+  /**
+   * This window only: Claude Code can ask the person before its conversation
+   * goes on as another account than the one it started on, as from 2.1.339
+   * with CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG not on as it started. `isAsked`
+   * once it did, sending nothing: the mod moves the window nowhere by itself
+   * from then on. `fix`: what lets it switch freely: the variable added to
+   * the settings and a restart (`add`), a restart alone, as the settings have
+   * it since (`restart`), or nothing, as it was on as the window started
+   * (`none`). `settingsFile`: where the variable goes.
+   */
+  accountDialog?: { isAsked?: boolean; fix: 'add' | 'restart' | 'none'; settingsFile: string }
   /** This window only: it was told that the login in use is spent and the session can't leave it. */
   isStuckTold?: boolean
   /**

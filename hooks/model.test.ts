@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import type { Reading, RotateTo, View } from '../types'
-import { DEFAULT_FOOTER, accountsDir, agoText, availableNow, blockedAdvice, braille, browsersFrom, browsersIn, chromeNote, credentialFrom, credentialsFile, footerStyleFrom, healthOf, identityFromProfile, isChromeOnPick, isNoBrowser, isPolicyRefusal, isUnansweredCall, isSpent, keychainItem, nextReset, pickStart, pickTarget, pie, roomOf, readingAge, readingFromUsage, restartSteps, retryAfter, scopeOf, rotateToFrom, shouldLeave, slotFromEnv, spentReading, roomColor, startWhy, storageDir, stuckText, usageReadAt, windowPct, withModelWeeks } from './model'
+import { DEFAULT_FOOTER, accountsDir, asksAccount, canConnectChrome, canMove, dialogProblem, dialogText, isEnvOn, isOwnerRefusal, refusedText, unconnectableKind, agoText, availableNow, blockedAdvice, braille, browsersFrom, browsersIn, chromeNote, credentialFrom, credentialsFile, footerStyleFrom, healthOf, identityFromProfile, isChromeOnPick, isNoBrowser, isPolicyRefusal, isUnansweredCall, isSpent, keychainItem, nextReset, pickStart, pickTarget, pie, roomOf, readingAge, readingFromUsage, restartSteps, retryAfter, scopeOf, rotateToFrom, shouldLeave, slotFromEnv, spentReading, roomColor, startWhy, storageDir, stuckText, usageReadAt, windowPct, withModelWeeks } from './model'
 
 const NOW = Date.parse('2026-10-12T10:00:00Z')
 const LATER = '2026-10-12T12:00:00Z'
@@ -518,4 +518,71 @@ test('Claude in Chrome is on the account picked for the extension only where its
   expect(isChromeOnPick({ ...base, activeId: '2' }, true)).toBe(true)
   expect(isChromeOnPick({ ...base, activeId: '2' }, false)).toBe(false)
   expect(isChromeOnPick(base, true)).toBe(false)
+})
+
+test('Claude Code takes the account question\'s variable as on as it reads its own switches: 1, true, yes or on, in any case', () => {
+  for (const on of ['1', 'true', 'TRUE', ' yes ', 'on']) expect(isEnvOn(on)).toBe(true)
+  for (const off of [undefined, '', '0', 'false', 'off', 'no', '2']) expect(isEnvOn(off)).toBe(false)
+})
+
+test('Claude Code asks before a conversation goes on as another account from 2.1.339 on; a version that can\'t be read is taken not to', () => {
+  expect(asksAccount('2.1.338')).toBe(false)
+  expect(asksAccount('2.1.339')).toBe(true)
+  expect(asksAccount('2.1.346-dev.20261214.t101500.sha1a2b3c4')).toBe(true)
+  expect(asksAccount('2.2.0')).toBe(true)
+  expect(asksAccount('3.0.1')).toBe(true)
+  expect(asksAccount('2.0.999')).toBe(false)
+  expect(asksAccount(undefined)).toBe(false)
+  expect(asksAccount('unknown')).toBe(false)
+})
+
+test('the line above the prompt says in one short sentence that the rotation needs the variable, or the restart left, and links the README\'s section on why', () => {
+  const base: View = { ...view({ '1': [20, 30], '2': [10, 20] }), sessionId: 'abc' }
+  const see = ' See https://github.com/ivokund/claude-account-rotator#claude-codes-account-question'
+  const mayAsk = (fix: 'add' | 'restart' | 'none'): View => ({ ...base, accountDialog: { fix, settingsFile: '~/.claude/settings.json' } })
+  expect(dialogText(mayAsk('add'))).toBe(`Account rotator can't switch accounts automatically until CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 is set.${see}`)
+  expect(dialogText(mayAsk('add'), false)).toBe("Account rotator can't switch accounts automatically until CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 is set.")
+  expect(dialogText(mayAsk('restart'))).toBe(`Account rotator can't switch accounts automatically in this window until it restarts (quit, then claude --resume abc).${see}`)
+  const asked = (fix: 'add' | 'restart' | 'none'): View => ({ ...base, accountDialog: { fix, settingsFile: '~/.claude/settings.json', isAsked: true } })
+  expect(dialogText(asked('add'))).toBe(`Account rotator won't switch this window: Claude Code asks first, until CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 is set.${see}`)
+  expect(dialogText(asked('none'))).toBe(`Account rotator won't switch this window: Claude Code asks before it goes on as another account.${see}`)
+  // The pane's box says the problem in a sentence.
+  expect(dialogProblem(mayAsk('add'))).toBe("Since 2.1.339, Claude Code asks before a conversation goes on as another account, and sends nothing until you answer, so the rotation can't switch accounts automatically.")
+  expect(dialogProblem(asked('add'))).toBe('Claude Code asked before this conversation went on as another account, so the rotation leaves this window where it is.')
+  expect(dialogProblem(asked('none'))).toBe(
+    'Claude Code asked before this conversation went on as another account, though CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG was set as it started, so the rotation leaves this window where it is.',
+  )
+})
+
+test('a window Claude Code asked about moves nowhere by itself: Chrome connects only on its own account, and says why; one it may ask about still moves', () => {
+  const asks: View = { ...view({ '1': [20, 30], '2': [10, 20] }), sessionId: 'abc', chromeAccountId: '2', accountDialog: { fix: 'add', settingsFile: '~/.claude/settings.json', isAsked: true } }
+  expect(canMove(view({ '1': [20, 30] }))).toBe(true)
+  expect(canMove({ ...asks, accountDialog: { fix: 'add', settingsFile: '~/.claude/settings.json' } })).toBe(true)
+  expect(canMove(asks)).toBe(false)
+  expect(canConnectChrome(asks)).toBe(false)
+  expect(canConnectChrome({ ...asks, activeId: '2' })).toBe(true)
+  expect(unconnectableKind(asks)).toBe('asks')
+  expect(unconnectableKind({ ...asks, isSwitchBlocked: true })).toBe('blocked')
+  expect(chromeNote(asks, 'asks')).toMatch(/Tell the user: To let the rotation switch this window, add .* then run: claude --resume abc\. That brings this conversation back with Chrome connected\. Don't suggest \/login: it doesn't fix this\.$/)
+  expect(stuckText({ ...asks, readings: { ...asks.readings, '1': { fiveHour: { pct: 100, resetsAt: LATER }, at: NOW } } }, NOW)).toBe(
+    'Account rotator: account 1 is out of usage, and Claude Code asks before this conversation goes on as another. Use now next to account 2 and send a message, then pick "Copy to … and continue".',
+  )
+})
+
+test('once Claude Code sent nothing, the person is told the window went back, or what to pick at their next message', () => {
+  const asked: View = { ...view({ '1': [20, 30], '2': [10, 20] }), activeId: '2', accountDialog: { fix: 'add', settingsFile: '~/.claude/settings.json', isAsked: true } }
+  expect(refusedText(asked, { id: '1', slot: '' })).toBe(
+    'Account rotator: Claude Code sent nothing as account 2, as it asks first, so this window is back on account 1 and Claude carries on in about 30 seconds. The rotation won\'t switch it again.',
+  )
+  expect(refusedText(asked, { id: '1', slot: '' }, false)).toBe('Account rotator: Claude Code sent nothing as account 2, as it asks first, so this window is back on account 1. The rotation won\'t switch it again.')
+  expect(refusedText(asked, undefined)).toBe(
+    'Account rotator: Claude Code sent nothing as account 2, as it asks first. At your next message, "Copy to … and continue" goes on as account 2. Exit Claude Code, its first answer, and Esc close the window.',
+  )
+})
+
+test('a turn Claude Code sent nothing for, as it asks before the conversation goes on as the account in use, is told from other failures', () => {
+  expect(isOwnerRefusal('invalid_request', 'This session belongs to another account, so nothing was sent. Send a message to choose which account to use.')).toBe(true)
+  expect(isOwnerRefusal('invalid_request', 'Your prompt is too long')).toBe(false)
+  expect(isOwnerRefusal('rate_limit', 'This session belongs to another account')).toBe(false)
+  expect(isOwnerRefusal('invalid_request', undefined)).toBe(false)
 })

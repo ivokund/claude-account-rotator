@@ -659,7 +659,12 @@ export function restartSteps(view: View): string {
  * spent, a new session would not help either.
  */
 export function stuckText(view: View, now: number): string | undefined {
-  if (!view.isSwitchBlocked || !isSpent(view.readings[view.activeId], now, viewScope(view)) || pickTarget(view, now) === undefined) return undefined
+  if (canMove(view) || !isSpent(view.readings[view.activeId], now, viewScope(view))) return undefined
+  const target = pickTarget(view, now)
+  if (target === undefined) return undefined
+  if (!view.isSwitchBlocked) {
+    return `${NAME}: account ${view.activeId} is out of usage, and Claude Code asks before this conversation goes on as another. Use now next to account ${target.id} and send a message, then pick "Copy to … and continue".`
+  }
   const login = isOnNormalLogin(view) ? '/login with your personal (Pro or Max) account. ' : ''
   return `Account ${view.activeId} is out of usage, and this window can't switch accounts. ${login}${restartSteps(view)}`
 }
@@ -667,6 +672,117 @@ export function stuckText(view: View, now: number): string | undefined {
 /** What the mod submits to have Claude carry on once the session has moved, its turn cut short. */
 export const CONTINUE =
   'Claude Code switched to another of your Claude accounts because the previous one hit its usage limit or lost its sign-in. Continue where you left off.'
+
+/** What the mod submits to have Claude carry on once the session is back on the account Claude Code sends its conversation as. */
+export const CONTINUE_OWNER =
+  'Claude Code sent nothing as another of your Claude accounts, as it asks before this conversation goes on as another account: the session is back on the one before. Continue where you left off.'
+
+// ---------------------------------------------------------------- Claude Code's account question
+// From 2.1.339 on, Claude Code can ask the person before a conversation goes
+// on as another account than the one it started on: it sends nothing, fails
+// subagents the same way, and at the next message offers Exit Claude Code
+// (picked as the question opens, as Esc is), Change login, or going on in a
+// copy of the conversation. Its rollout turns that on account by account.
+// CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1, set where Claude Code starts, as under
+// `env` in its settings, turns it off: Claude Code reads it only then.
+
+/** The release of Claude Code that brought the question, the variable that turns it off, and the README's words on it. */
+export const DIALOG_SINCE = '2.1.339'
+export const DIALOG_VARIABLE = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'
+export const DIALOG_README = 'https://github.com/ivokund/claude-account-rotator#claude-codes-account-question'
+
+/** The mod as its words outside the pane name it. */
+const NAME = 'Account rotator'
+
+/** Whether Claude Code takes a variable's value as on, as it reads its own: 1, true, yes or on. */
+export function isEnvOn(value: string | undefined): boolean {
+  return value !== undefined && ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase())
+}
+
+/** A version's release as one number, to compare; undefined for one not spelled as a release. */
+function releaseOf(version: string | undefined): number | undefined {
+  const at = /^(\d+)\.(\d+)\.(\d+)/.exec(version ?? '')
+  return at === null ? undefined : (Number(at[1]) * 1e6 + Number(at[2])) * 1e6 + Number(at[3])
+}
+
+/**
+ * Whether Claude Code `version`, as `claude --version` prints it, can ask
+ * before a conversation goes on as another account. One that can't be read is
+ * taken not to: a turn it sends nothing for still tells.
+ */
+export function asksAccount(version: string | undefined): boolean {
+  const at = releaseOf(version)
+  return at !== undefined && at >= (releaseOf(DIALOG_SINCE) ?? 0)
+}
+
+/**
+ * Whether the mod may move this window by itself: Claude Code lets it switch,
+ * and hasn't asked before its conversation goes on as another account.
+ */
+export function canMove(view: View): boolean {
+  return view.isSwitchBlocked !== true && view.accountDialog?.isAsked !== true
+}
+
+/**
+ * The line above the prompt, and the toast, while Claude Code can ask before
+ * this window's conversation goes on as another account, or has: one short
+ * sentence, then the README's section on why and how to set the variable,
+ * where `isLinked`. The pane says the rest.
+ */
+export function dialogText(view: View, isLinked = true): string {
+  const dialog = view.accountDialog
+  const until = dialog?.fix === 'restart' ? `until it restarts (quit, then ${resumeCommand(view)})` : `until ${DIALOG_VARIABLE}=1 is set`
+  const text =
+    dialog?.isAsked === true
+      ? dialog.fix === 'none'
+        ? `${NAME} won't switch this window: Claude Code asks before it goes on as another account.`
+        : `${NAME} won't switch this window: Claude Code asks first, ${until}.`
+      : `${NAME} can't switch accounts automatically${dialog?.fix === 'restart' ? ' in this window' : ''} ${until}.`
+  return isLinked ? `${text} See ${DIALOG_README}` : text
+}
+
+/** The pane's box says the problem in one sentence: Claude Code can ask before this window's conversation goes on as another account, or did. */
+export function dialogProblem(view: View): string {
+  const dialog = view.accountDialog
+  if (dialog?.isAsked !== true) {
+    return `Since ${DIALOG_SINCE}, Claude Code asks before a conversation goes on as another account, and sends nothing until you answer, so the rotation can't switch accounts automatically.`
+  }
+  const set = dialog.fix === 'none' ? `, though ${DIALOG_VARIABLE} was set as it started` : ''
+  return `Claude Code asked before this conversation went on as another account${set}, so the rotation leaves this window where it is.`
+}
+
+/** How to have this window switch freely: the variable added to the settings and a restart, or the restart alone; nothing where it was set as the window started. */
+export function dialogFix(view: View): string {
+  const dialog = view.accountDialog
+  if (dialog?.fix === 'none') return ''
+  const restart = restartSteps(view)
+  if (dialog?.fix === 'restart') return `${DIALOG_VARIABLE} is in your settings now: ${restart.charAt(0).toLowerCase()}${restart.slice(1)}.`
+  return `To let the rotation switch this window, add "${DIALOG_VARIABLE}": "1" under "env" in ${dialog?.settingsFile ?? '~/.claude/settings.json'}, then ${restart.charAt(0).toLowerCase()}${restart.slice(1)}.`
+}
+
+/** What the person is told as they move a window Claude Code can ask about (Use now, Rotate now, Remove): which answer goes on. */
+export function pickedDialogText(target: Account): string {
+  return `${NAME}: if Claude Code asks at your next message, "Copy to … and continue" goes on as account ${target.id}. Exit Claude Code, its first answer, and Esc close the window.`
+}
+
+/**
+ * What the person is told once Claude Code sent nothing as the account in
+ * use, as it asks first: `back` where the session moved back to the account
+ * before, Claude carrying on once that lands where it can; else what to pick
+ * at their next message.
+ */
+export function refusedText(view: View, back: Account | undefined, canGoOn = true): string {
+  const sent = `${NAME}: Claude Code sent nothing as account ${view.activeId}, as it asks first`
+  if (back !== undefined) {
+    return `${sent}, so this window is back on account ${back.id}${canGoOn ? ' and Claude carries on in about 30 seconds' : ''}. The rotation won't switch it again.`
+  }
+  return `${sent}. At your next message, "Copy to … and continue" goes on as account ${view.activeId}. Exit Claude Code, its first answer, and Esc close the window.`
+}
+
+/** Claude Code's words for a turn it sent nothing for, as it asks before the conversation goes on as the account in use. */
+export function isOwnerRefusal(error: string, message: string | undefined): boolean {
+  return error === 'invalid_request' && /belongs to another account/.test(message ?? '')
+}
 
 /** The MCP server Claude Code runs Claude in Chrome as, and the names of its tools. */
 export const CHROME_SERVER = 'claude-in-chrome'
@@ -725,7 +841,12 @@ export function isNoBrowser(text: string): boolean {
  */
 export function canConnectChrome(view: View): boolean {
   const own = view.chromeAccountId
-  return own !== undefined && view.hasChrome !== false && (!view.isSwitchBlocked || view.activeId === own)
+  return own !== undefined && view.hasChrome !== false && (canMove(view) || view.activeId === own)
+}
+
+/** Why Connect can't move a session that isn't on the extension's account: Claude Code refuses the switch, or would ask before it goes on there. */
+export function unconnectableKind(view: View): 'blocked' | 'asks' {
+  return view.isSwitchBlocked === true ? 'blocked' : 'asks'
 }
 
 /**
@@ -751,7 +872,7 @@ export function isChromeSignedOut(view: View): boolean {
 
 /** Whether Claude Code submitted `text` for the mod, as it does to carry on: no message of the person's. */
 export function isOwnPrompt(text: string): boolean {
-  return text === CONTINUE || /^Claude in Chrome is connected as Claude account .+\. Continue where you left off\.$/.test(text)
+  return text === CONTINUE || text === CONTINUE_OWNER || /^Claude in Chrome is connected as Claude account .+\. Continue where you left off\.$/.test(text)
 }
 
 /** What brings this conversation back in a new session, which starts on Claude Code's login, free to switch. */
@@ -768,7 +889,7 @@ export function resumeCommand(view: View): string {
  * where the extension's account needs a sign-in first; or one held back that
  * Claude didn't make, a plugin's or a hook's, which Connect doesn't wait on.
  */
-export type ChromeNoteKind = 'held' | 'connecting' | 'no-browser' | 'blocked' | 'unset' | 'unconnected' | 'signed-out' | 'unready'
+export type ChromeNoteKind = 'held' | 'connecting' | 'no-browser' | 'blocked' | 'asks' | 'unset' | 'unconnected' | 'signed-out' | 'unready'
 
 /**
  * What Claude reads about Claude in Chrome, in place of Claude Code's advice
@@ -825,6 +946,15 @@ export function chromeNote(view: View, kind: ChromeNoteKind, isAgent = false): s
         `Claude in Chrome isn't connected as ${own}, and this session can't connect it: Claude Code doesn't let this session switch accounts. ` +
         `Tell the user that to use Chrome, they quit Claude Code (in a background session, with /stop: /exit only detaches) and run \`${resumeCommand(view)}\` in a terminal, which brings this conversation back with Chrome connected. ${noLogin}`
       )
+    case 'asks': {
+      const fix = dialogFix(view)
+      return (
+        `Claude in Chrome isn't connected as ${own}, and the account-rotator mod doesn't move this session there to connect it: ` +
+        'Claude Code asks the user before this conversation goes on as another account. ' +
+        (fix === '' ? 'Tell the user Chrome connects only in a new conversation, or once they move this one there themselves. ' : `Tell the user: ${fix} That brings this conversation back with Chrome connected. `) +
+        noLogin
+      )
+    }
     case 'unset':
       return (
         `${found} The user's Chrome extension answers only the Claude account it is signed in to, and the account-rotator mod doesn't know which one that is. ` +

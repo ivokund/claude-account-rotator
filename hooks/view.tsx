@@ -1,10 +1,9 @@
 import type { Elements, RenderChildren, RenderSurface } from 'claude-code'
 
-import type { Account, Fill, FooterRun, FooterStyle, Glyphs, Highlight, RotateTo, StartOn, UsageWindow, View } from '../types'
+import type { Account, Fill, FooterRun, FooterStyle, Glyphs, Highlight, LeaveAt, RotateTo, StartOn, UsageWindow, View } from '../types'
 import {
   GLYPHS,
-  LEAVE_FIVE_HOUR,
-  LEAVE_SEVEN_DAY,
+  LEAVE_CHOICES,
   SIGN_IN_WARN_MS,
   availableNow,
   blockedAdvice,
@@ -49,6 +48,7 @@ export type Actions = {
   setFooter: (change: Partial<FooterStyle>) => void
   setRotateTo: (rotateTo: RotateTo) => void
   setStartOn: (startOn: StartOn) => void
+  setLeaveAt: (change: Partial<LeaveAt>) => void
   tryChromeAccount: (id: string) => void
   toggleChromeOthers: () => void
   connectChrome: () => void
@@ -68,7 +68,7 @@ function rooms(view: View, a: Account, i: number, now: number): readonly [number
   const scope = viewScope(view)
   const week = roomLeft(r?.sevenDay, now)
   const model = roomLeft(modelWindow(r, scope), now)
-  return [availableNow(r, now, scope), model === undefined ? week : week === undefined ? model : Math.min(week, model)]
+  return [availableNow(r, now, view.leaveAt, scope), model === undefined ? week : week === undefined ? model : Math.min(week, model)]
 }
 
 /** A percent's room color, lighter while the pointer is over the footer. */
@@ -281,30 +281,40 @@ function toggle(ui: Ui, key: string, label: string, on: boolean, set: (on: boole
 /** Settings' names take a column of their own; their presses wrap under each other on a narrow pane. */
 const NAME_WIDTH = 9
 
-/** One setting: its name, then its options as presses, the picked one marked. */
-function choice<T extends string>(
+/** A setting's options as presses, the picked one marked, each keyed `<key>-<value>`; then any words after them. */
+function radios<T extends string | number>(ui: Ui, key: string, options: readonly (readonly [T, string])[], picked: T, pick: (value: T) => void, after?: string) {
+  const { Box, Text, Button } = ui
+  return (
+    <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+      {options.map(([value, label]) => (
+        <Button key={`${key}-${value}`} plain onPress={() => pick(value)}>
+          <Text color={value === picked ? ACCENT : undefined} dimColor={value !== picked}>
+            {value === picked ? '●' : '○'} {label}
+          </Text>
+        </Button>
+      ))}
+      {after !== undefined && <Text dimColor>{after}</Text>}
+    </Box>
+  )
+}
+
+/** One setting: its name in a column `width` wide, then its options as presses, the picked one marked. */
+function choice<T extends string | number>(
   ui: Ui,
   key: string,
   name: string,
   options: readonly (readonly [T, string])[],
   picked: T,
   pick: (value: T) => void,
+  { width = NAME_WIDTH, after }: { width?: number; after?: string } = {},
 ) {
-  const { Box, Text, Button } = ui
+  const { Box, Text } = ui
   return (
     <Box key={key} flexDirection="row">
-      <Box width={NAME_WIDTH} flexShrink={0}>
+      <Box width={width} flexShrink={0}>
         <Text dimColor>{name}</Text>
       </Box>
-      <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
-        {options.map(([value, label]) => (
-          <Button key={`${key}-${value}`} plain onPress={() => pick(value)}>
-            <Text color={value === picked ? ACCENT : undefined} dimColor={value !== picked}>
-              {value === picked ? '●' : '○'} {label}
-            </Text>
-          </Button>
-        ))}
-      </Box>
+      {radios(ui, key, options, picked, pick, after)}
     </Box>
   )
 }
@@ -325,10 +335,7 @@ const ROTATE_CHOICES = [
   ['order', 'next in list'],
   ['off', 'disabled'],
 ] as const satisfies readonly (readonly [RotateTo, string])[]
-const START_CHOICES = [
-  ['login', "Claude Code's login"],
-  ['fresh', 'a fresh 5-hour window'],
-] as const satisfies readonly (readonly [StartOn, string])[]
+const LEAVE_PICKS = LEAVE_CHOICES.map(left => [left, `${left}%`] as const)
 const PREVIEW_CHOICES = [
   ['real', 'your usage'],
   ['demo', 'demo values'],
@@ -373,11 +380,39 @@ function FooterSettings(ui: Ui, view: View, act: Actions) {
   ])
 }
 
-/** Which login the rotation moves to, and where new sessions start. */
+/** The rotation's settings' names, under its two headings: wide enough for "or week has". */
+const ROTATION_NAME_WIDTH = 13
+
+/**
+ * The rotation's settings: when it leaves an account (the room left of its
+ * session and of its week, which a model's own week follows) and where it
+ * moves to then; and where a new window starts.
+ */
 function RotationSettings(ui: Ui, view: View, act: Actions) {
+  const { Box, Text } = ui
+  const login = view.accounts.find(a => a.slot === '')
+  const scope = viewScope(view)
+  const named = { width: ROTATION_NAME_WIDTH }
+  const startChoices = [
+    ['login', `stay on Claude Code's login${login === undefined ? '' : `, account ${login.id}`}`],
+    ['fresh', 'move to an account with a fresh session'],
+  ] as const satisfies readonly (readonly [StartOn, string])[]
   return section(ui, 'rotation', 'Usage based rotation', [
-    choice(ui, 'rotate-to', 'Move to', ROTATE_CHOICES, view.rotateTo, act.setRotateTo),
-    choice(ui, 'start-on', 'Start on', START_CHOICES, view.startOn, act.setStartOn),
+    <Text key="when">When</Text>,
+    <Box key="when-rows" flexDirection="column" marginLeft={2}>
+      {choice(ui, 'leave-session', 'session has', LEAVE_PICKS, view.leaveAt.session, session => act.setLeaveAt({ session }), { ...named, after: 'left' })}
+      {choice(ui, 'leave-week', 'or week has', LEAVE_PICKS, view.leaveAt.week, week => act.setLeaveAt({ week }), {
+        ...named,
+        after: scope === undefined ? 'left' : `left, its ${scope} week too`,
+      })}
+      {choice(ui, 'rotate-to', 'move to', ROTATE_CHOICES, view.rotateTo, act.setRotateTo, named)}
+    </Box>,
+    <Box key="start-on-head" marginTop={1}>
+      <Text>On startup</Text>
+    </Box>,
+    <Box key="start-on-row" marginLeft={2}>
+      {radios(ui, 'start-on', startChoices, view.startOn, act.setStartOn)}
+    </Box>,
   ])
 }
 
@@ -552,11 +587,11 @@ export function Band(ui: Ui, view: View, now: number, act: Actions) {
   const stuck = stuckText(view, now) ?? (view.accountDialog === undefined ? undefined : dialogText(view))
   if (stuck !== undefined) return <Text color="warning">{`⚠ ${stuck}`}</Text>
   const scope = viewScope(view)
-  const spent = view.accounts.every(a => isSpent(view.readings[a.id], now, scope))
+  const spent = view.accounts.every(a => isSpent(view.readings[a.id], now, view.leaveAt, scope))
   if (view.accounts.length > 0 && spent) {
     const at = nextReset(view, now)
     // Spent for this session's model alone: other models still have room.
-    const isModelOnly = scope !== undefined && view.accounts.some(a => !isSpent(view.readings[a.id], now))
+    const isModelOnly = scope !== undefined && view.accounts.some(a => !isSpent(view.readings[a.id], now, view.leaveAt))
     return (
       <Text color="warning">
         Every Claude account is near its {isModelOnly ? `${scope} limit` : 'limit'}{at === undefined ? '' : `; the next frees up ${untilText(at, now)}`}.
@@ -705,38 +740,16 @@ function accountRows(ui: Ui, view: View, a: Account, now: number, act: Actions) 
           {`   ${age}`}
         </Text>
       )}
+      {view.keptId === a.id && isActive && (
+        <Text key="kept" dimColor>
+          {'   you picked it: this window stays on it until it hits its limit'}
+        </Text>
+      )}
       {expiry !== undefined && expiry - now < SIGN_IN_WARN_MS && (
         <Text color="warning">   sign-in runs out {untilText(expiry, now)}; signing in again renews it</Text>
       )}
     </Box>
   )
-}
-
-/** Where the rotation moves to, as its setting picks. */
-const RULE_TARGETS: Record<Exclude<RotateTo, 'off'>, string> = {
-  reset: 'the account whose 5-hour window resets soonest',
-  room: 'the account with the most room right now',
-  order: 'the next account in the list with room',
-}
-
-/**
- * When the rotation moves on, counted the way the footer shows it (room left,
- * or what is used), and where to; for a session on a model with a week of its
- * own, that week too.
- */
-function rule(fill: Fill, rotateTo: RotateTo, scope: string | undefined): string {
-  if (rotateTo === 'off') return 'Rotation is disabled: the session stays on the account in use until you pick another.'
-  const model =
-    scope === undefined
-      ? ''
-      : fill === 'left'
-        ? ` (or ${100 - LEAVE_SEVEN_DAY}% of its ${scope} week, as this session uses ${scope})`
-        : ` (or ${LEAVE_SEVEN_DAY}% of its ${scope} week, as this session uses ${scope})`
-  const when =
-    fill === 'left'
-      ? `Once the account in use has ${100 - LEAVE_FIVE_HOUR}% of its 5-hour window or ${100 - LEAVE_SEVEN_DAY}% of its week${model} left`
-      : `Once the account in use has used ${LEAVE_FIVE_HOUR}% of its 5-hour window or ${LEAVE_SEVEN_DAY}% of its week${model}`
-  return `${when}, moves to ${RULE_TARGETS[rotateTo]}.`
 }
 
 /**
@@ -797,38 +810,28 @@ function blockedRule(view: View): string {
 }
 
 /**
- * Claude Code's own login, the one new sessions start on, as its sign-in
- * says: whose account it is, and its plan, a Team or Enterprise one keeping
- * those sessions from switching. In a session on another login, /login signs
- * in that one instead.
+ * Where Claude Code's own login, the one new sessions start on, is a Team or
+ * Enterprise seat, as its sign-in says: those sessions can't switch, and what
+ * to do about it. Nothing for a personal login.
  */
-function LoginLine({ Text }: Ui, view: View) {
+function SeatLine({ Text }: Ui, view: View) {
   const normal = view.accounts.find(a => a.slot === '')
   if (normal === undefined) return undefined
   const who = view.holders[normal.id]?.who ?? normal
-  const isSeat = isSeatPlan(who.plan)
-  const text = [
-    `Claude Code's login: account ${normal.id}${who.email === undefined ? '' : ` (${who.email})`}${who.plan === undefined ? '' : `, ${planText(who.plan)}`}.`,
-    isSeat
-      ? "New sessions start on it, and can't switch accounts: /login with your personal (Pro or Max) account in a session on it, then restart Claude."
-      : view.startOn === 'fresh'
-        ? "New sessions start on an account whose 5-hour window hasn't started, the one whose week resets soonest, or on it when none has one."
-        : 'New sessions start on it.',
-    ...(view.activeId === normal.id ? [] : [`/login in this session signs in account ${view.activeId} instead.`]),
-  ]
+  if (!isSeatPlan(who.plan)) return undefined
   return (
-    <Text key="login" color={isSeat ? 'warning' : undefined} dimColor={!isSeat}>
-      {text.join(' ')}
+    <Text key="login" color="warning">
+      {`Claude Code's login, account ${normal.id}, is ${planText(who.plan ?? '')}: new sessions start on it and can't switch accounts. /login with your personal (Pro or Max) account in a session on it, then restart Claude.`}
     </Text>
   )
 }
 
 /**
- * The pane: when the rotation moves on (or that it can't), and Claude Code's
- * own login, then every account, its usage and what can be done with it, then
- * Claude in Chrome in a session that has it, where the rotation moves to, and
- * the footer's settings, each group in its box. While Anthropic rate limits
- * usage checks, the accounts say their readings may be old.
+ * The pane: what keeps this window from switching, if anything, then the
+ * rotation's settings, every account, its usage and what can be done with
+ * it, Claude in Chrome in a session that has it, and the footer's settings,
+ * each group in its box, and the mod's version. While Anthropic rate limits usage
+ * checks, the accounts say their readings may be old.
  */
 export function Pane(ui: Ui, view: View, now: number, act: Actions) {
   const { Box, Text, Button } = ui
@@ -851,16 +854,17 @@ export function Pane(ui: Ui, view: View, now: number, act: Actions) {
   return (
     <Box flexDirection="column" rowGap={1}>
       {DialogBox(ui, view)}
-      {view.isSwitchBlocked ? (
-        <Text color="warning">{blockedRule(view)}</Text>
-      ) : (
-        view.accountDialog?.isAsked !== true && <Text dimColor>{rule(view.footer.fill, view.rotateTo, viewScope(view))}</Text>
-      )}
-      {LoginLine(ui, view)}
+      {view.isSwitchBlocked === true && <Text color="warning">{blockedRule(view)}</Text>}
+      {SeatLine(ui, view)}
+      {RotationSettings(ui, view, act)}
       {section(ui, 'accounts', 'Accounts', accounts)}
       {(view.hasChrome === true || view.chromeAccountId !== undefined || (view.chromeAccountIds?.length ?? 0) > 0) && ChromeSettings(ui, view, act)}
-      {RotationSettings(ui, view, act)}
       {FooterSettings(ui, view, act)}
+      {view.version !== undefined && (
+        <Box key="version" justifyContent="flex-end">
+          <Text dimColor>account-rotator {view.version}</Text>
+        </Box>
+      )}
     </Box>
   )
 }

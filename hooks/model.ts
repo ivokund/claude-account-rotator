@@ -1,9 +1,13 @@
-import type { Account, Fill, FooterStyle, Glyphs, Health, Highlight, Reading, RotateTo, StartOn, UsageWindow, View } from '../types'
+import type { Account, Fill, FooterStyle, Glyphs, Health, Highlight, LeaveAt, Reading, RotateTo, StartOn, UsageWindow, View } from '../types'
 
-/** Leave a login once its 5-hour window is this full (percent). */
-export const LEAVE_FIVE_HOUR = 90
-/** Leave a login once its weekly window is this full (percent). */
-export const LEAVE_SEVEN_DAY = 95
+/** What the pane offers for when the rotation leaves a login: this percent of its 5-hour window, or of its week, left. */
+export const LEAVE_CHOICES = [10, 5, 1] as const
+/**
+ * By default the rotation leaves a login with 10% of its 5-hour window or 1%
+ * of its week left. A week's room left at its reset is lost; a 5-hour
+ * window's only waits, as the login is used again once that window refills.
+ */
+export const DEFAULT_LEAVE_AT: LeaveAt = { session: 10, week: 1 }
 /** Warn this long before a login's refresh token runs out. */
 export const SIGN_IN_WARN_MS = 3 * 24 * 3600_000
 
@@ -27,6 +31,7 @@ export const EMPTY_VIEW: View = {
   footer: DEFAULT_FOOTER,
   rotateTo: DEFAULT_ROTATE_TO,
   startOn: DEFAULT_START_ON,
+  leaveAt: DEFAULT_LEAVE_AT,
   hasFontBlocks: false,
 }
 
@@ -47,6 +52,13 @@ export function rotateToFrom(value: unknown): RotateTo {
 /** Where new sessions start, as stored; unknown is the default's. */
 export function startOnFrom(value: unknown): StartOn {
   return isOneOf(value, START_ONS) ? value : DEFAULT_START_ON
+}
+
+/** When the rotation leaves a login, as stored; a part missing or not one of the choices is the default's. */
+export function leaveAtFrom(value: unknown): LeaveAt {
+  const v = typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {}
+  const pick = (left: unknown, fallback: number) => ((LEAVE_CHOICES as readonly unknown[]).includes(left) ? (left as number) : fallback)
+  return { session: pick(v.session, DEFAULT_LEAVE_AT.session), week: pick(v.week, DEFAULT_LEAVE_AT.week) }
 }
 
 /** The footer's look as stored; any part missing or unknown is the default's. */
@@ -85,10 +97,10 @@ export function windowPct(w: UsageWindow | undefined, now: number): number | und
  * its own, once that week is spent. Undefined before any 5-hour reading, and
  * once the 5-hour window has reset since its reading, while the week has room.
  */
-export function availableNow(r: Reading | undefined, now: number, scope?: string): number | undefined {
+export function availableNow(r: Reading | undefined, now: number, leave: LeaveAt, scope?: string): number | undefined {
   if (r?.fiveHour === undefined) return undefined
-  if ((windowPct(r.sevenDay, now) ?? 0) >= LEAVE_SEVEN_DAY) return 0
-  if ((windowPct(modelWindow(r, scope), now) ?? 0) >= LEAVE_SEVEN_DAY) return 0
+  if ((windowPct(r.sevenDay, now) ?? 0) >= 100 - leave.week) return 0
+  if ((windowPct(modelWindow(r, scope), now) ?? 0) >= 100 - leave.week) return 0
   return roomLeft(r.fiveHour, now)
 }
 
@@ -151,17 +163,31 @@ export function modelWindow(r: Reading | undefined, scope: string | undefined): 
   return scope === undefined ? undefined : r?.models?.[scope]
 }
 
-/** Past a leave threshold: the 5-hour window, the week, or, for a session on such a model, the model's own week. */
-export function isSpent(r: Reading | undefined, now: number, scope?: string): boolean {
+/** Past a leave mark: the 5-hour window, the week, or, for a session on such a model, the model's own week. */
+export function isSpent(r: Reading | undefined, now: number, leave: LeaveAt, scope?: string): boolean {
   return (
-    (windowPct(r?.fiveHour, now) ?? 0) >= LEAVE_FIVE_HOUR ||
-    (windowPct(r?.sevenDay, now) ?? 0) >= LEAVE_SEVEN_DAY ||
-    (windowPct(modelWindow(r, scope), now) ?? 0) >= LEAVE_SEVEN_DAY
+    (windowPct(r?.fiveHour, now) ?? 0) >= 100 - leave.session ||
+    (windowPct(r?.sevenDay, now) ?? 0) >= 100 - leave.week ||
+    (windowPct(modelWindow(r, scope), now) ?? 0) >= 100 - leave.week
   )
 }
 
+/**
+ * At a limit: the 5-hour window, the week or, for a session on such a model,
+ * the model's own week, full, as a reading shows it or a turn that hit it
+ * marked it (`spentReading`).
+ */
+export function isAtLimit(r: Reading | undefined, now: number, scope?: string): boolean {
+  return [r?.fiveHour, r?.sevenDay, modelWindow(r, scope)].some(w => (windowPct(w, now) ?? 0) >= 100)
+}
+
+/** The room a login has before it hits a limit: the least left of its windows, an unread one or one reset since counted as fresh. */
+function roomToLimit(r: Reading | undefined, now: number, scope?: string): number {
+  return Math.min(...[r?.fiveHour, r?.sevenDay, modelWindow(r, scope)].map(w => roomLeft(w, now) ?? 100))
+}
+
 export function shouldLeave(view: View, now: number): boolean {
-  return view.health[view.activeId]?.kind === 'login-needed' || isSpent(view.readings[view.activeId], now, viewScope(view))
+  return view.health[view.activeId]?.kind === 'login-needed' || isSpent(view.readings[view.activeId], now, view.leaveAt, viewScope(view))
 }
 
 /**
@@ -179,8 +205,8 @@ export function limitingWindow(r: Reading | undefined): 'fiveHour' | 'sevenDay' 
  * For a session on a model with a week of its own, the smaller of that and
  * the model week's room.
  */
-export function roomOf(r: Reading | undefined, now: number, scope?: string): number | undefined {
-  const room = limitingWindow(r) === 'sevenDay' ? roomLeft(r?.sevenDay, now) : availableNow(r, now, scope)
+export function roomOf(r: Reading | undefined, now: number, leave: LeaveAt, scope?: string): number | undefined {
+  const room = limitingWindow(r) === 'sevenDay' ? roomLeft(r?.sevenDay, now) : availableNow(r, now, leave, scope)
   const model = roomLeft(modelWindow(r, scope), now)
   return model === undefined ? room : room === undefined ? model : Math.min(room, model)
 }
@@ -192,19 +218,25 @@ function limitReset(r: Reading | undefined, now: number): number {
   return Date.parse(w.resetsAt)
 }
 
+/** A week holds several 5-hour windows' worth: a percent of its room as about this many of a 5-hour window's. A rough guess, to tell which one a turn ran out of. */
+const WEEK_PER_FIVE_HOUR = 5
+
 /**
  * A login's reading once a turn hit its usage limit before its usage showed
- * it: the window that limits it, full, which every session sees. For a
- * session on a model with a week of its own, that week instead, but only
- * where it is fuller than both the 5-hour window and the week: then the turn
- * more likely hit it, and sessions on other models still have the login's
- * room. Noted as the usage endpoint's answers are (`usageAt`), so a response
- * another session reports for the login doesn't undo it.
+ * it: the window the turn more likely ran out of, full, which every session
+ * sees: the week where its room left, weighed as WEEK_PER_FIVE_HOUR of the
+ * 5-hour window's, is the less, else the window that limits the login. For a session on a model with a week of its own,
+ * that week instead, but only where it is fuller than both the 5-hour window
+ * and the week: then the turn more likely hit it, and sessions on other
+ * models still have the login's room. Noted as the usage endpoint's answers
+ * are (`usageAt`), so a response another session reports for the login
+ * doesn't undo it.
  */
 export function spentReading(r: Reading | undefined, now: number, scope?: string): Reading {
-  const key = limitingWindow(r)
   const model = modelWindow(r, scope)
   const used = (w: UsageWindow | undefined) => windowPct(w, now) ?? 0
+  const isWeek = r?.fiveHour !== undefined && r.sevenDay !== undefined && (roomLeft(r.sevenDay, now) ?? 100) * WEEK_PER_FIVE_HOUR < (roomLeft(r.fiveHour, now) ?? 100)
+  const key = isWeek ? 'sevenDay' : limitingWindow(r)
   if (scope !== undefined && model !== undefined && used(model) > Math.max(used(r?.fiveHour), used(r?.sevenDay))) {
     return { ...r, models: { ...r?.models, [scope]: { pct: 100, ...(model.resetsAt ? { resetsAt: model.resetsAt } : {}) } }, usageAt: now, at: now }
   }
@@ -213,7 +245,7 @@ export function spentReading(r: Reading | undefined, now: number, scope?: string
 }
 
 /**
- * The signed-in login below both thresholds to move to, as `rotateTo` picks:
+ * The signed-in login short of every leave mark to move to, as `rotateTo` picks:
  * the one that can serve the most right now (unread counts as fresh); the one
  * whose limit (its 5-hour window, or its week) resets soonest, so room about
  * to refill is used first, the most room breaking ties; or the next in the
@@ -223,9 +255,9 @@ export function spentReading(r: Reading | undefined, now: number, scope?: string
 export function pickTarget(view: View, now: number): Account | undefined {
   const scope = viewScope(view)
   const ready = view.accounts.filter(
-    a => a.id !== view.activeId && view.health[a.id]?.kind === 'ok' && !isSpent(view.readings[a.id], now, scope),
+    a => a.id !== view.activeId && view.health[a.id]?.kind === 'ok' && !isSpent(view.readings[a.id], now, view.leaveAt, scope),
   )
-  const available = (a: Account) => roomOf(view.readings[a.id], now, scope) ?? 100
+  const available = (a: Account) => roomOf(view.readings[a.id], now, view.leaveAt, scope) ?? 100
   const byRoom = (a: Account, b: Account) => available(b) - available(a)
   switch (view.rotateTo) {
     case 'room':
@@ -241,6 +273,35 @@ export function pickTarget(view: View, now: number): Account | undefined {
       return after.find(a => ready.includes(a))
     }
   }
+}
+
+/**
+ * With no login short of its leave marks, the one with the most room before
+ * a limit, its last few percent: a signed-in login other than the one in use
+ * that is not at a limit itself.
+ */
+export function pickReserve(view: View, now: number): Account | undefined {
+  const scope = viewScope(view)
+  const room = (a: Account) => roomToLimit(view.readings[a.id], now, scope)
+  return view.accounts
+    .filter(a => a.id !== view.activeId && view.health[a.id]?.kind === 'ok' && !isAtLimit(view.readings[a.id], now, scope))
+    .sort((a, b) => room(b) - room(a))[0]
+}
+
+/**
+ * Where the session moves on to: the login `pickTarget` picks; with none, a
+ * login's last few percent (`pickReserve`), but only once the login in use
+ * is at its limit or out of its sign-in, so the session uses up one login's
+ * room before the next's and doesn't swing between them. For a press
+ * (`isPress`, Rotate now), once the login in use is past a leave mark.
+ */
+export function pickMove(view: View, now: number, isPress = false): Account | undefined {
+  const target = pickTarget(view, now)
+  if (target !== undefined) return target
+  const r = view.readings[view.activeId]
+  const scope = viewScope(view)
+  const isDone = view.health[view.activeId]?.kind === 'login-needed' || (isPress ? isSpent(r, now, view.leaveAt, scope) : isAtLimit(r, now, scope))
+  return isDone ? pickReserve(view, now) : undefined
 }
 
 /**
@@ -301,9 +362,9 @@ export function nextReset(view: View, now: number): number | undefined {
   const times = view.accounts.flatMap(a => {
     const r = view.readings[a.id]
     const windows: [UsageWindow | undefined, number][] = [
-      [r?.fiveHour, LEAVE_FIVE_HOUR],
-      [r?.sevenDay, LEAVE_SEVEN_DAY],
-      [modelWindow(r, scope), LEAVE_SEVEN_DAY],
+      [r?.fiveHour, 100 - view.leaveAt.session],
+      [r?.sevenDay, 100 - view.leaveAt.week],
+      [modelWindow(r, scope), 100 - view.leaveAt.week],
     ]
     const resets = windows.filter(([w, leave]) => (windowPct(w, now) ?? 0) >= leave).map(([w]) => Date.parse(w?.resetsAt ?? ''))
     return resets.length === 0 || resets.some(at => !Number.isFinite(at)) ? [] : [Math.max(...resets)]
@@ -659,7 +720,8 @@ export function restartSteps(view: View): string {
  * spent, a new session would not help either.
  */
 export function stuckText(view: View, now: number): string | undefined {
-  if (canMove(view) || !isSpent(view.readings[view.activeId], now, viewScope(view))) return undefined
+  if (canMove(view) || !isSpent(view.readings[view.activeId], now, view.leaveAt, viewScope(view))) return undefined
+  // Only for an account with room: a restart for another's last few percent is not worth saying.
   const target = pickTarget(view, now)
   if (target === undefined) return undefined
   if (!view.isSwitchBlocked) {

@@ -11,15 +11,13 @@ import type {
   Timer,
 } from 'claude-code'
 
-import type { Account, FooterStyle, Health, Holder, Reading, RotateTo, StartOn, View } from '../types'
+import type { Account, FooterStyle, Health, Holder, LeaveAt, Reading, RotateTo, StartOn, View } from '../types'
 import {
   CHROME_SERVER,
   CHROME_TOOL,
   CONTINUE,
   CONTINUE_OWNER,
   EMPTY_VIEW,
-  LEAVE_FIVE_HOUR,
-  LEAVE_SEVEN_DAY,
   accountsDir,
   blockedText,
   browsersIn,
@@ -38,6 +36,7 @@ import {
   identityFromStatus,
   isChromeOnPick,
   isChromeSignedOut,
+  isAtLimit,
   isEnvOn,
   isLoginOf,
   isOwnPrompt,
@@ -48,8 +47,10 @@ import {
   keychainItem,
   keychainUser,
   label,
+  leaveAtFrom,
   modelWindow,
   newestReading,
+  pickMove,
   pickStart,
   pickTarget,
   pickedDialogText,
@@ -277,6 +278,7 @@ async function mergeStore($: Host): Promise<void> {
   const footer = footerStyleFrom(await $.store.get('footer'))
   const rotateTo = rotateToFrom(await $.store.get('rotate-to'))
   const startOn = startOnFrom(await $.store.get('start-on'))
+  const leaveAt = leaveAtFrom(await $.store.get('leave-at'))
   const chrome = await $.store.get('chrome-account')
   const chromeAccountId = typeof chrome === 'string' && accounts.some(a => a.id === chrome) ? chrome : undefined
   const seen = await $.store.get('chrome-accounts')
@@ -296,7 +298,7 @@ async function mergeStore($: Host): Promise<void> {
       const holder = holders[a.id] ?? v.holders[a.id]
       if (holder !== undefined) nextHolders[a.id] = holder
     }
-    return { ...v, accounts, readings: nextReadings, health: nextHealth, holders: nextHolders, footer, rotateTo, startOn, chromeAccountId, chromeAccountIds, usagePausedUntil }
+    return { ...v, accounts, readings: nextReadings, health: nextHealth, holders: nextHolders, footer, rotateTo, startOn, leaveAt, chromeAccountId, chromeAccountIds, usagePausedUntil }
   })
 }
 
@@ -317,6 +319,14 @@ async function setRotateTo($: Host, rotateTo: RotateTo): Promise<void> {
 async function setStartOn($: Host, startOn: StartOn): Promise<void> {
   await $.store.set('start-on', startOn)
   await setView($, v => ({ ...v, startOn }))
+}
+
+/** Changes when the rotation leaves a login, for every session; this one moves on at once where the account in use is past the new mark. */
+async function setLeaveAt($: Host, change: Partial<LeaveAt>): Promise<void> {
+  const leaveAt = { ...(await getView($)).leaveAt, ...change }
+  await $.store.set('leave-at', leaveAt)
+  await setView($, v => ({ ...v, leaveAt }))
+  await maybeRotate($)
 }
 
 /**
@@ -616,7 +626,7 @@ async function onOwnerRefusal($: Host): Promise<void> {
   }
   backAt = await $.clock.now()
   // Claude carries on where that account has room left, as the rotation leaves one with a little; one with none says so as the rotation would, and waits for the person.
-  const canGoOn = after.health[back.id]?.kind !== 'login-needed' && (roomOf(after.readings[back.id], now, viewScope(after)) ?? 100) > 0
+  const canGoOn = after.health[back.id]?.kind !== 'login-needed' && (roomOf(after.readings[back.id], now, after.leaveAt, viewScope(after)) ?? 100) > 0
   await say($, refusedText(after, back, canGoOn), !wasAsked)
   if (canGoOn) carryOnAfter($, SETTLE_MS, CONTINUE_OWNER)
   else await maybeRotate($)
@@ -772,8 +782,9 @@ function whyLeave(view: View, now: number): string {
   const week = windowPct(r?.sevenDay, now) ?? 0
   const scope = viewScope(view)
   const model = windowPct(modelWindow(r, scope), now) ?? 0
+  const weekMark = 100 - view.leaveAt.week
   const [window, used] =
-    five >= LEAVE_FIVE_HOUR ? ['5-hour window', five] : week < LEAVE_SEVEN_DAY && model >= LEAVE_SEVEN_DAY ? [`${scope} week`, model] : ['week', week]
+    five >= 100 - view.leaveAt.session ? ['5-hour window', five] : week < weekMark && model >= weekMark ? [`${scope} week`, model] : ['week', week]
   return view.footer.fill === 'left'
     ? `account ${view.activeId} has ${Math.round(100 - used)}% of its ${window} left`
     : `account ${view.activeId} has used ${Math.round(used)}% of its ${window}`
@@ -805,10 +816,19 @@ async function maybeRotate($: Host): Promise<boolean> {
   const { pending } = view
   // The person's pick, made or held back by the refresh guard, is not the rotation's to replace.
   const isWaiting = held?.options.isPicked === true || (pending !== undefined && (pending.isPicked === true || isAwaited(pending)))
-  if (isConnectingChrome || view.rotateTo === 'off' || isWaiting || !shouldLeave(view, now)) return false
+  if (isConnectingChrome || view.rotateTo === 'off' || isWaiting || !shouldLeave(view, now) || isKept(view, now)) return false
   // With none to move to, the band above the prompt says when the next login frees up.
-  const target = pickTarget({ ...view, accounts: view.accounts.filter(a => !untaken.has(a.id)) }, now)
+  const target = pickMove({ ...view, accounts: view.accounts.filter(a => !untaken.has(a.id)) }, now)
   return target === undefined ? false : switchTo($, target, whyLeave(view, now))
+}
+
+/** The window stays on the account the person picked past its leave mark, until that account hits its limit or needs a sign-in. */
+function isKept(view: View, now: number): boolean {
+  return (
+    view.keptId === view.activeId &&
+    view.health[view.activeId]?.kind !== 'login-needed' &&
+    !isAtLimit(view.readings[view.activeId], now, viewScope(view))
+  )
 }
 
 /**
@@ -884,6 +904,8 @@ async function switchTo($: Host, target: Account, why: string, options: SwitchOp
       ...(isQuiet ? {} : { why }),
       ...(isPicked ? { isPicked } : {}),
     },
+    // A move of its own ends the person's pick; Connect's quiet visits come back to it.
+    keptId: isQuiet || target.id === v.keptId ? v.keptId : undefined,
     removing: undefined,
   }))
   watchSwitch($, now)
@@ -1131,7 +1153,9 @@ async function onStopFailure($: Host, error: string, message?: string): Promise<
     const from = view.accounts.find(a => a.id === pending.from)
     if (from !== undefined) await checkAccount($, from, true)
     await checkAccount($, active, true)
-    if (!shouldLeave(await getView($), await $.clock.now())) {
+    const settled = await getView($)
+    // A login the person keeps is left only at its limit: the turn more likely hit the one the session left.
+    if (!shouldLeave(settled, await $.clock.now()) || isKept(settled, await $.clock.now())) {
       if (isConnectingChrome) isCutByVisit = true
       // Once the switch lands, as a turn the switch itself cut short would.
       else carryOnAfter($, Math.max(0, pending.since + SETTLE_MS - (await $.clock.now())))
@@ -1144,8 +1168,8 @@ async function onStopFailure($: Host, error: string, message?: string): Promise<
     await checkAccount($, active, true)
     const now = await $.clock.now()
     const after = await getView($)
-    if (!shouldLeave(after, now)) {
-      // The limit was hit before the usage call shows it: count the window that limits the login as full.
+    if (!isAtLimit(after.readings[active.id], now, viewScope(after))) {
+      // The limit was hit before the usage call shows it: count the window the turn more likely ran out of as full.
       await saveReading($, active.id, spentReading(after.readings[active.id], now, viewScope(after)))
     }
   }
@@ -1279,7 +1303,7 @@ function shouldConnectAtOpen(view: View, now: number): boolean {
   return (
     health !== 'login-needed' &&
     health !== 'logging-in' &&
-    !isSpent(view.readings[target.id], now, viewScope(view)) &&
+    !isSpent(view.readings[target.id], now, view.leaveAt, viewScope(view)) &&
     (answered.length === 0 || answered.includes(target.id))
   )
 }
@@ -1441,7 +1465,7 @@ async function leaveVisit($: Host, to: Account, why?: string, isPick = false): P
   const view = await getView($)
   const health = view.health[to.id]?.kind
   const canServe = health !== 'login-needed' && health !== 'logging-in' && !shouldLeave({ ...view, activeId: to.id }, now)
-  if (view.rotateTo === 'off' || canServe || isPick) {
+  if (view.rotateTo === 'off' || canServe || isPick || isKept({ ...view, activeId: to.id }, now)) {
     await switchTo($, to, why ?? 'back from connecting Claude in Chrome', { isQuiet: why === undefined, isPicked: isPick })
     return
   }
@@ -1662,10 +1686,15 @@ async function checkActive($: Host): Promise<void> {
   await maybeRotate($)
 }
 
-/** Rotate now: moves to the login the pane's Rotation setting picks, as the rotation would once this one runs low; with it off, the most room. */
+/**
+ * Rotate now: moves to the login the pane's Rotation setting picks, as the
+ * rotation would once this one runs low; with it off, the most room. With
+ * every other login past its leave mark, as this one is, the one with the
+ * most room before its limit.
+ */
 async function rotate($: Host): Promise<void> {
   const view = await getView($)
-  const target = pickTarget(view, await $.clock.now())
+  const target = pickMove(view, await $.clock.now(), true)
   if (target === undefined) tell($, 'No other Claude account can take over right now.')
   else await moveByHand($, target, 'you pressed Rotate now')
 }
@@ -1698,8 +1727,13 @@ function actions($: Host): Actions {
     use: id =>
       background(
         unlessConnecting($, async () => {
-          const account = (await getView($)).accounts.find(a => a.id === id)
-          return account === undefined ? false : moveByHand($, account, 'you picked it', { isPicked: true })
+          const view = await getView($)
+          const account = view.accounts.find(a => a.id === id)
+          if (account === undefined) return false
+          const moved = await moveByHand($, account, 'you picked it', { isPicked: true })
+          // Picked past its leave mark, it is the person's to use up: the rotation leaves the window there until its limit.
+          if (moved && isSpent(view.readings[id], await $.clock.now(), view.leaveAt, viewScope(view))) await setView($, v => ({ ...v, keptId: id }))
+          return moved
         }),
       ),
     askRemove: id => background(setView($, v => ({ ...v, removing: id }))),
@@ -1707,6 +1741,7 @@ function actions($: Host): Actions {
     setFooter: change => background(setFooter($, change)),
     setRotateTo: rotateTo => background(setRotateTo($, rotateTo)),
     setStartOn: startOn => background(setStartOn($, startOn)),
+    setLeaveAt: change => background(setLeaveAt($, change)),
     tryChromeAccount: id => background(tryChromeAccount($, id)),
     toggleChromeOthers: () => background(setView($, v => ({ ...v, isChromeOthersShown: !v.isChromeOthersShown }))),
     connectChrome: () => background(connectChrome($)),
@@ -1721,11 +1756,23 @@ async function noteModel($: Host, model: string): Promise<boolean> {
   return true
 }
 
+/** The mod's version, as its manifest states it. */
+async function ownVersion($: Host): Promise<string | undefined> {
+  try {
+    const { version } = JSON.parse(await $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`)) as { version?: unknown }
+    return typeof version === 'string' ? version : undefined
+  } catch (error) {
+    await debug($, `reading the mod's version failed: ${String(error)}`)
+    return undefined
+  }
+}
+
 /** First run makes the normal login number 1; then: which login this session uses, and Claude in Chrome connected as the extension's account. */
 async function boot($: Host, isInteractive: boolean, open: () => void = () => {}): Promise<void> {
   // Terminal.app is the terminal that names itself so and draws block characters from its font.
   const hasFontBlocks = (await $.env.get('TERM_PROGRAM')) === 'Apple_Terminal'
-  await setView($, v => ({ ...v, hasFontBlocks }))
+  const version = await ownVersion($)
+  await setView($, v => ({ ...v, hasFontBlocks, ...(version === undefined ? {} : { version }) }))
   let accounts = await loadAccounts($)
   if (accounts.length === 0) {
     accounts = [{ id: '1', slot: '' }]

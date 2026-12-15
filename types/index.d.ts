@@ -59,6 +59,13 @@ export type RotateTo = 'reset' | 'room' | 'order' | 'off'
  */
 export type StartOn = 'login' | 'fresh'
 
+/**
+ * When the rotation leaves a login, as the percent it has left: of its 5-hour
+ * window (`session`), and of its week (`week`), which a model's own week
+ * (Fable's) follows. Picked in the pane and kept across sessions.
+ */
+export type LeaveAt = { session: number; week: number }
+
 /** The footer's look, picked in the pane and kept across sessions. */
 export type FooterStyle = {
   session: Glyphs
@@ -127,6 +134,16 @@ export type View = {
   rotateTo: RotateTo
   /** Where new sessions start, picked in the pane and kept across sessions. */
   startOn: StartOn
+  /** When the rotation leaves a login, picked in the pane and kept across sessions. */
+  leaveAt: LeaveAt
+  /**
+   * This window only: the account the person moved it to with Use now while
+   * that account was past a leave mark. The rotation leaves the window there
+   * until the account hits its limit; another move ends it.
+   */
+  keptId?: string
+  /** This window only: the mod's version, from its manifest. */
+  version?: string
   /** This window only: Claude Code's security default refuses switching, as on a Team or Enterprise account. */
   isSwitchBlocked?: boolean
   /** This window only: CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG was on as it started, so Claude Code doesn't ask before its conversation goes on as another account. */

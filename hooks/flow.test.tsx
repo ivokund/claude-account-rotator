@@ -21,6 +21,8 @@ type World = {
   files: Record<string, string | null>
   /** Per token, the 5-hour and the week percent used, null for a window the plan does not report; and when the week resets. */
   usage: Record<string, [number | null, number | null, string?]>
+  /** The mod's manifest, as its own plugin.json reads. */
+  manifest?: string
   /** Per token, its Fable week's percent, as the usage endpoint's `limits` lists it. */
   fable?: Record<string, number>
   /** The session's model, as `$.session.model()` answers it. */
@@ -318,6 +320,7 @@ function world(on: On, w: World, store: Record<string, unknown>): MockClock {
   on('fs.write', () => ({ value: undefined }))
   on('fs.exists', (_$, e) => ({ value: posix(e.path) === '/System/Library/CoreServices/SystemVersion.plist' && w.system === 'macOS' }))
   on('fs.read', (_$, e) => {
+    if (w.manifest !== undefined && posix(e.path).endsWith('/.claude-plugin/plugin.json')) return { value: w.manifest }
     const text = w.files[posix(e.path)]
     if (text === null) return { deny: `EACCES: permission denied, open '${e.path}'` }
     return text === undefined ? { deny: `ENOENT: no such file or directory, open '${e.path}'` } : { value: text }
@@ -367,6 +370,12 @@ const PANE_PROPS = {
   scroll: { offset: 0, bodyRows: 30 },
   view: {},
 } as const
+
+/** The value picked in one of the pane's rows of presses: the one marked ●, its press keyed `<key>-<value>`. */
+async function pickedIn(drawing: { findAll: (query: { type: string }) => Promise<{ key: string | undefined; text: string }[]> }, key: string): Promise<string | undefined> {
+  const presses = await drawing.findAll({ type: 'Button' })
+  return presses.find(p => p.key?.startsWith(`${key}-`) === true && p.text.startsWith('●'))?.key?.slice(key.length + 1)
+}
 
 /** A model request, as a turn sends one: Claude Code reads the sign-in again first, once its last read has run out. */
 async function request($: Engine, clock: MockClock): Promise<void> {
@@ -668,7 +677,8 @@ test('with rotation disabled, a spent login or a turn that dies on the usage lim
   expect(w.envSets).toEqual([])
   expect(w.submitted).toEqual([])
   const pane = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'Pane', requestId: 'claude-accounts', props: PANE_PROPS })
-  expect(await pane.find({ text: /^Rotation is disabled/ })).toBeDefined()
+  // Move to says so.
+  expect(await pickedIn(pane, 'rotate-to')).toBe('off')
   await pane.unmount()
 })
 
@@ -1407,7 +1417,7 @@ test('Connect\'s visit, made over a switch no request tested, leaves the login t
   expect(w.usageAsked.slice(-2)).toEqual(['tok-2', 'tok-1'])
 })
 
-test('an account picked with Use now, low as it is, stays an idle session\'s until a request confirms it: the rotation moves on only then', async ($, on) => {
+test('an account picked with Use now past its leave mark stays the window\'s until it hits its limit, and the pane says so; then the rotation moves on and Claude carries on', async ($, on) => {
   const { w, clock } = await threeKnown(on, [[20, 30], [95, 30], [10, 30]])
   await start($, clock)
   const pane = await mountPane($)
@@ -1416,21 +1426,131 @@ test('an account picked with Use now, low as it is, stays an idle session\'s unt
   expect(slots(w)).toEqual([SLOT2])
   await clock.advance(36_000)
   expect(w.toasts.filter(t => /^Switched to Claude account 2 .*: you picked it\.$/.test(t))).toHaveLength(1)
-  // Minutes of the minute's checks, login 2 past its mark all along: the pick stays.
-  await clock.advance(5 * 60_000)
+  // Requests go out as login 2, and their responses show it past its mark: the pick stays all the same.
+  for (const used of [95, 97, 99]) {
+    await request($, clock)
+    await $.session.measure({
+      context: { window: 200_000 },
+      rateLimits: [
+        { kind: 'five_hour', percentUsed: used, resetsAt: '2026-10-12T12:00:00Z' },
+        { kind: 'seven_day', percentUsed: 30, resetsAt: '2026-10-18T03:00:00Z' },
+      ],
+      changed: ['rateLimits'],
+    })
+    await clock.settle()
+    await clock.advance(5 * 60_000)
+  }
   expect(slots(w)).toEqual([SLOT2])
-  // The first request goes out as login 2, and its response shows it low: now the rotation moves on, as from any login.
+  await pane.redraw()
+  expect((await pane.find({ key: 'account-2' }))?.text).toMatch(/you picked it: this window stays on it until it hits its limit/)
+  // A turn that dies on login 2's limit moves on, and Claude carries on once the switch lands.
+  w.usage['tok-2'] = [100, 31]
+  await $.classic.StopFailure({ error: 'rate_limit' })
+  await clock.settle()
+  expect(slots(w)).toEqual([SLOT2, SLOT3])
+  await clock.advance(36_000)
+  expect(w.submitted).toEqual([expect.stringMatching(/Continue where you left off/)])
+  await pane.redraw()
+  expect(await pane.find({ text: /you picked it/ })).toBeUndefined()
+  await pane.unmount()
+})
+
+test('an account picked with Use now with room left is the rotation\'s again once it runs low: only a pick past the mark stays', async ($, on) => {
+  const { w, clock } = await threeKnown(on, [[20, 30], [50, 30], [10, 30]])
+  await start($, clock)
+  const pane = await mountPane($)
+  await pane.press({ key: 'use-2' })
+  await clock.settle()
+  await clock.advance(36_000)
   await request($, clock)
   await $.session.measure({
     context: { window: 200_000 },
     rateLimits: [
-      { kind: 'five_hour', percentUsed: 95, resetsAt: '2026-10-12T12:00:00Z' },
+      { kind: 'five_hour', percentUsed: 92, resetsAt: '2026-10-12T12:00:00Z' },
       { kind: 'seven_day', percentUsed: 30, resetsAt: '2026-10-18T03:00:00Z' },
     ],
     changed: ['rateLimits'],
   })
   await clock.settle()
   expect(slots(w)).toEqual([SLOT2, SLOT3])
+  await pane.unmount()
+})
+
+test('with every account past its leave mark the window stays until its own runs out, then a turn that dies on the limit moves to the one with the most left, and Claude carries on', async ($, on) => {
+  // Each past a mark: 1 and 3 their 5-hour window, 2 its week, with 0.5% of it left.
+  const { w, clock } = await threeKnown(on, [[93, 40], [30, 99.5], [96, 50]])
+  await start($, clock)
+  await clock.advance(36_000)
+  expect(slots(w)).toEqual([])
+  const band = await mountBand($)
+  expect((await band.find({ text: /^Every Claude account is near its limit/ }))?.text).toBeDefined()
+  await band.unmount()
+  // Login 1 runs out: the session moves to login 3, with 4% before its limit, not to 2, with half a percent of its week.
+  w.usage['tok-1'] = [100, 41]
+  await $.classic.StopFailure({ error: 'rate_limit' })
+  await clock.settle()
+  expect(slots(w)).toEqual([SLOT3])
+  await clock.advance(36_000)
+  expect(w.submitted).toEqual([expect.stringMatching(/Continue where you left off/)])
+  // Past its mark on login 3 as well, it doesn't swing on to 2 before login 3 runs out too.
+  await clock.advance(10 * 60_000)
+  expect(slots(w)).toEqual([SLOT3])
+  // Login 3 runs out: login 2's last half percent is next. Its week is the window marked full when it runs out in turn.
+  w.usage['tok-3'] = [100, 51]
+  await $.classic.StopFailure({ error: 'rate_limit' })
+  await clock.settle()
+  expect(slots(w)).toEqual([SLOT3, SLOT2])
+})
+
+test('Rotate now on an account past its mark, every other one past its own, moves to the one with the most left before its limit', async ($, on) => {
+  const { w, clock } = await threeKnown(on, [[93, 40], [30, 99.5], [96, 50]])
+  await start($, clock)
+  const pane = await mountPane($)
+  await pane.press({ key: 'rotate' })
+  await clock.settle()
+  expect(slots(w)).toEqual([SLOT3])
+  await pane.unmount()
+})
+
+test('the pane picks when the rotation leaves an account, for every session: a week mark this account is past moves it at once', async ($, on) => {
+  const shared: Record<string, unknown> = {}
+  const { w, clock } = await threeKnown(on, [[20, 97], [10, 30], [30, 40]], world => (world.shared = shared))
+  await start($, clock)
+  await clock.advance(36_000)
+  // By default a week is left with 1% left: 3% left is room to use.
+  expect(slots(w)).toEqual([])
+  const pane = await mountPane($)
+  expect((await pane.findAll({ type: 'Button' })).filter(b => b.key?.startsWith('leave-session-')).map(b => b.text)).toEqual(['● 10%', '○ 5%', '○ 1%'])
+  expect(await pickedIn(pane, 'leave-session')).toBe('10')
+  expect(await pickedIn(pane, 'leave-week')).toBe('1')
+  await pane.press({ key: 'leave-week-5' })
+  await clock.settle()
+  expect(shared['leave-at']).toEqual({ session: 10, week: 5 })
+  expect(slots(w)).toEqual([SLOT2])
+  await clock.advance(36_000)
+  expect(w.toasts.filter(t => /^Switched to Claude account 2 .*: account 1 has 3% of its week left\.$/.test(t))).toHaveLength(1)
+  await pane.redraw()
+  expect(await pickedIn(pane, 'leave-week')).toBe('5')
+  await pane.press({ key: 'leave-session-1' })
+  await clock.settle()
+  expect(shared['leave-at']).toEqual({ session: 1, week: 5 })
+  await pane.unmount()
+})
+
+test('a stored leave mark that is none of the choices is the default\'s', async ($, on) => {
+  const { clock } = await threeKnown(on, [[20, 30], [10, 30], [30, 40]], w => (w.shared = { 'leave-at': { session: 50, week: 'all' } }))
+  await start($, clock)
+  const pane = await mountPane($)
+  expect(await pickedIn(pane, 'leave-session')).toBe('10')
+  expect(await pickedIn(pane, 'leave-week')).toBe('1')
+  await pane.unmount()
+})
+
+test('the pane ends with the mod\'s version, as its manifest states it', async ($, on) => {
+  const { clock } = await threeKnown(on, [[20, 30], [10, 30], [30, 40]], w => (w.manifest = JSON.stringify({ name: 'account-rotator', version: '9.8.7' })))
+  await start($, clock)
+  const pane = await mountPane($)
+  expect((await pane.find({ key: 'version' }))?.text).toBe('account-rotator 9.8.7')
   await pane.unmount()
 })
 
@@ -1687,11 +1807,11 @@ test('with next in list picked, Rotate now moves to the login after the one in u
   const clock = world(on, w, three)
   await start($, clock)
   const pane = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'Pane', requestId: 'claude-accounts', props: PANE_PROPS })
-  expect(await pane.find({ text: /moves to the account whose 5-hour window resets soonest/ })).toBeDefined()
+  expect(await pickedIn(pane, 'rotate-to')).toBe('reset')
   await pane.press({ key: 'rotate-to-order' })
   await clock.settle()
   await pane.redraw()
-  expect(await pane.find({ text: /moves to the next account in the list with room/ })).toBeDefined()
+  expect(await pickedIn(pane, 'rotate-to')).toBe('order')
   await pane.press({ key: 'rotate' })
   await clock.settle()
   expect(w.envSets).toEqual([{ name: 'CLAUDE_SECURESTORAGE_CONFIG_DIR', value: SLOT2 }])
@@ -1917,7 +2037,7 @@ test('a /login in a session on login 3 as its own account again, as a new token 
   await pane.unmount()
 })
 
-test('the pane names Claude Code\'s own login, where new sessions start, and its plan; on another login it says /login there signs that one in', async ($, on) => {
+test('for a personal login the pane draws no prose above the accounts: On startup names Claude Code\'s login by its number, on any account', async ($, on) => {
   const w = fresh()
   w.keychain['Claude Code-credentials'] = blob('tok-1')
   w.keychain[await keychainItem(SLOT2)] = blob('tok-2', NOW + 6 * HOUR, 'team')
@@ -1927,11 +2047,16 @@ test('the pane names Claude Code\'s own login, where new sessions start, and its
   const clock = world(on, w, TWO_LOGINS)
   await start($, clock)
   const pane = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'Pane', requestId: 'claude-accounts', props: PANE_PROPS })
-  expect(await pane.find({ type: 'Text', text: "Claude Code's login: account 1 (one@example.com), personal Max. New sessions start on it." })).toBeDefined()
+  expect((await pane.findAll({ type: 'Button' })).filter(b => b.key?.startsWith('start-on-')).map(b => b.text)).toEqual([
+    "● stay on Claude Code's login, account 1",
+    '○ move to an account with a fresh session',
+  ])
+  expect(await pane.find({ type: 'Text', text: /^Claude Code's login|New sessions start|Once the account in use/ })).toBeUndefined()
   await pane.press({ key: 'rotate' })
   await clock.settle()
   await pane.redraw()
-  expect(await pane.find({ type: 'Text', text: /^Claude Code's login: account 1 \(one@example\.com\), personal Max\. New sessions start on it\. \/login in this session signs in account 2 instead\.$/ })).toBeDefined()
+  expect(await pickedIn(pane, 'start-on')).toBe('login')
+  expect(await pane.find({ type: 'Text', text: /^Claude Code's login|\/login in this session/ })).toBeUndefined()
   await pane.unmount()
 })
 
@@ -1943,7 +2068,7 @@ test('a Team seat as Claude Code\'s own login is told in the pane: new sessions 
   const clock = world(on, w, TWO_LOGINS)
   await start($, clock)
   const pane = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'Pane', requestId: 'claude-accounts', props: PANE_PROPS })
-  const line = await pane.find({ type: 'Text', text: /^Claude Code's login: account 1 \(one@example\.com\), a Team seat\. New sessions start on it, and can't switch accounts: / })
+  const line = await pane.find({ type: 'Text', text: /^Claude Code's login, account 1, is a Team seat: new sessions start on it and can't switch accounts\. \/login with your personal / })
   expect(line?.props).toMatchObject({ color: 'warning' })
   await pane.unmount()
 })
@@ -1966,7 +2091,7 @@ test('a /login on Claude Code\'s login that signs in a Team seat on the list lea
   expect(w.toasts.filter(t => /^Claude account 1 \(one@example.com · Org\) needs a sign-in \(signed in as account 2 now\)/.test(t))).toHaveLength(1)
   expect(w.envSets).toEqual([{ name: 'CLAUDE_SECURESTORAGE_CONFIG_DIR', value: SLOT2 }])
   const pane = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'Pane', requestId: 'claude-accounts', props: PANE_PROPS })
-  const line = await pane.find({ type: 'Text', text: /^Claude Code's login: account 1 \(two@example\.com\), a Team seat\. New sessions start on it, and can't switch accounts: .* \/login in this session signs in account 2 instead\.$/ })
+  const line = await pane.find({ type: 'Text', text: /^Claude Code's login, account 1, is a Team seat: new sessions start on it and can't switch accounts\./ })
   expect(line?.props).toMatchObject({ color: 'warning' })
   await pane.unmount()
 })
@@ -1977,7 +2102,7 @@ test('a view kept from the code before a hot reload, which lacks what this code 
   w.usage['tok-1'] = [20, 30]
   w.owners = { 'tok-1': 'one@example.com' }
   const clock = world(on, w, TWO_LOGINS)
-  // A hot reload keeps the view as the version before this one wrote it, with no `holders`: the first read finds that.
+  // A hot reload keeps the view as the version before this one wrote it, with no `holders` or `leaveAt`: the first read finds that.
   const before ={ accounts: TWO_LOGINS.accounts, readings: {}, health: {}, activeId: '1', footer: DEFAULT_FOOTER, rotateTo: 'reset', hasFontBlocks: false }
   let isKept = false
   on('state.get', async (_$, e, next) => {
@@ -1988,7 +2113,8 @@ test('a view kept from the code before a hot reload, which lacks what this code 
   })
   await start($, clock)
   const pane = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'Pane', requestId: 'claude-accounts', props: PANE_PROPS })
-  expect(await pane.find({ type: 'Text', text: "Claude Code's login: account 1 (one@example.com), personal Max. New sessions start on it." })).toBeDefined()
+  expect(await pickedIn(pane, 'start-on')).toBe('login')
+  expect(await pickedIn(pane, 'leave-week')).toBe('1')
   await pane.unmount()
 })
 
@@ -2964,7 +3090,7 @@ test('a Stop at the prompt, with no turn running, leaves Claude waiting on Chrom
 
 // Fable has a week of its own inside the account's week: Fable use counts toward both, other models toward the week alone.
 
-/** Account 1, Claude Code's login, with 20% of its week left but its Fable week at 96%; account 2 has room in both. */
+/** Account 1, Claude Code's login, with 20% of its week left but its Fable week at 99%; account 2 has room in both. */
 async function fableWorld(on: Parameters<typeof world>[0], model: string): Promise<{ w: World; clock: MockClock; slot2: string }> {
   const w = fresh()
   const slot2 = `${HOME}/.claude/accounts/2`
@@ -2973,7 +3099,7 @@ async function fableWorld(on: Parameters<typeof world>[0], model: string): Promi
   w.keychain[await keychainItem(slot2)] = blob('tok-2')
   w.usage['tok-1'] = [null, 80, '2026-10-13T03:00:00Z']
   w.usage['tok-2'] = [null, 10, '2026-10-18T03:00:00Z']
-  w.fable = { 'tok-1': 96, 'tok-2': 5 }
+  w.fable = { 'tok-1': 99, 'tok-2': 5 }
   const clock = world(on, w, { accounts: [{ id: '1', slot: '', email: '1@example.com' }, { id: '2', slot: slot2, email: '2@example.com' }] })
   return { w, clock, slot2 }
 }
@@ -2988,12 +3114,12 @@ async function requestOn($: Engine, clock: MockClock, model: string, agentId?: s
   await clock.settle()
 }
 
-test('a Fable session moves once its account\'s Fable week reaches 95%, though its week has room', async ($, on) => {
+test('a Fable session moves once its account\'s Fable week reaches 99%, though its week has room', async ($, on) => {
   const { w, clock, slot2 } = await fableWorld(on, 'claude-fable-5-2')
   await start($, clock)
   expect(w.envSets).toEqual([{ name: 'CLAUDE_SECURESTORAGE_CONFIG_DIR', value: slot2 }])
   await clock.advance(36_000)
-  expect(w.toasts.filter(t => /^Switched to Claude account 2 .*: account 1 has 4% of its Fable week left\.$/.test(t))).toHaveLength(1)
+  expect(w.toasts.filter(t => /^Switched to Claude account 2 .*: account 1 has 1% of its Fable week left\.$/.test(t))).toHaveLength(1)
 })
 
 test('an Opus session stays on an account whose Fable week is spent while its week has room', async ($, on) => {
@@ -3031,7 +3157,7 @@ test('a /model to Fable moves the session as it is made, before its next request
   expect(w.envSets).toEqual([{ name: 'CLAUDE_SECURESTORAGE_CONFIG_DIR', value: slot2 }])
 })
 
-test('a Fable session at work, its responses reporting the week all along, still has its Fable week read, and moves once that reaches 95%', async ($, on) => {
+test('a Fable session at work, its responses reporting the week all along, still has its Fable week read, and moves once that reaches 99%', async ($, on) => {
   const { w, clock, slot2 } = await fableWorld(on, 'claude-fable-5-2')
   w.keychain['Claude Code-credentials'] = blob('tok-1', NOW + 24 * HOUR)
   w.keychain[await keychainItem(slot2)] = blob('tok-2', NOW + 24 * HOUR)
@@ -3049,7 +3175,7 @@ test('a Fable session at work, its responses reporting the week all along, still
   }
   await work(12)
   expect(w.envSets).toEqual([])
-  w.fable = { 'tok-1': 96, 'tok-2': 5 }
+  w.fable = { 'tok-1': 99, 'tok-2': 5 }
   await work(12)
   expect(w.envSets).toEqual([{ name: 'CLAUDE_SECURESTORAGE_CONFIG_DIR', value: slot2 }])
 })
@@ -3067,10 +3193,10 @@ test('a response\'s reading keeps the Fable week another window read since: save
   const clock = world(on, w, TWO_LOGINS)
   await start($, clock)
   expect(shared['usage:1']).toMatchObject({ models: { Fable: { pct: 60 } }, usageAt: NOW })
-  // Another window's usage check, 20 seconds on, finds the Fable week at 96%.
+  // Another window's usage check, 20 seconds on, finds the Fable week at 99%.
   await clock.advance(20_000)
   const week = { pct: 80, resetsAt: '2026-10-13T03:00:00Z' }
-  const read = { models: { Fable: { pct: 96, resetsAt: '2026-10-13T03:00:00Z' } }, usageAt: NOW + 20_000 }
+  const read = { models: { Fable: { pct: 99, resetsAt: '2026-10-13T03:00:00Z' } }, usageAt: NOW + 20_000 }
   shared['usage:1'] = read
   shared['reading:1'] = { sevenDay: week, ...read, at: NOW + 20_000 }
   // This window's next response reports the week alone, before the minute's sync brought the other's reading in.
@@ -3095,7 +3221,7 @@ test('a reading a window on an older version stored, without the Fable week, doe
     ...TWO_LOGINS,
     // The older window's, a moment ago; beside it what the usage endpoint last told a window on this version.
     'reading:1': { sevenDay: { pct: 80, resetsAt: '2026-10-13T03:00:00Z' }, at: NOW - 10_000 },
-    'usage:1': { models: { Fable: { pct: 96, resetsAt: '2026-10-13T03:00:00Z' } }, usageAt: NOW - 60_000 },
+    'usage:1': { models: { Fable: { pct: 99, resetsAt: '2026-10-13T03:00:00Z' } }, usageAt: NOW - 60_000 },
   })
   await start($, clock)
   expect(w.usageAsked).toEqual(['tok-2'])
@@ -3138,18 +3264,19 @@ test('a response keeps the Fable week the usage check read, and the pane shows i
   const pane = await mountPane($)
   const row = (await pane.find({ key: 'account-1' }))?.text ?? ''
   expect(row).toMatch(/week▰{6}▱{4} 59% left.*Fable▰{4}▱{6} 40% left/)
-  expect(await pane.find({ text: /or 5% of its Fable week, as this session uses Fable\) left/ })).toBeDefined()
+  // The week's leave mark covers the Fable week too, as this session uses Fable.
+  expect(await pane.find({ type: 'Text', text: 'left, its Fable week too' })).toBeDefined()
   await pane.unmount()
 })
 
 test('a Fable session\'s footer shows each account\'s fuller week, and with every Fable week spent the band says so', async ($, on) => {
   const { w, clock } = await fableWorld(on, 'claude-fable-5-2')
-  w.fable = { 'tok-1': 96, 'tok-2': 97 }
+  w.fable = { 'tok-1': 99, 'tok-2': 99.5 }
   await start($, clock)
   expect(w.envSets).toEqual([])
   const footer = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'SessionMode', props: { modes: [] } })
-  // Account 1's week has 20% left, its Fable week 4%: the footer shows 4%.
-  expect((await footer.find(GLYPHS))?.text).toMatch(/ 4% $/)
+  // Account 1's week has 20% left, its Fable week 1%: the footer shows 1%.
+  expect((await footer.find(GLYPHS))?.text).toMatch(/ 1% $/)
   await footer.unmount()
   const band = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'AbovePrompt', props: BAND_PROPS })
   expect((await band.find({ text: /^Every Claude account is near its/ }))?.text).toMatch(/^Every Claude account is near its Fable limit; the next frees up in /)
@@ -3163,13 +3290,13 @@ test('a Fable session\'s footer shows nothing to serve right now on an account w
   w.keychain[await keychainItem(SLOT2)] = blob('tok-2')
   w.usage['tok-1'] = [30, 50]
   w.usage['tok-2'] = [20, 30]
-  w.fable = { 'tok-1': 96, 'tok-2': 97 }
+  w.fable = { 'tok-1': 99, 'tok-2': 99.5 }
   const clock = world(on, w, TWO_LOGINS)
   await start($, clock)
   expect(w.envSets).toEqual([])
   const footer = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'SessionMode', props: { modes: [] } })
-  // Account 1 has 70% of its 5-hour window left, but its Fable week is spent: none right now, over the Fable week's 4%.
-  expect((await footer.find(GLYPHS))?.text).toMatch(/ 0% \n.* 4% $/)
+  // Account 1 has 70% of its 5-hour window left, but its Fable week is spent: none right now, over the Fable week's 1%.
+  expect((await footer.find(GLYPHS))?.text).toMatch(/ 0% \n.* 1% $/)
   await footer.unmount()
 })
 
@@ -3205,7 +3332,7 @@ test('with Claude Code\'s login picked to start on, the default, a new session s
   await clock.advance(36_000)
   expect(w.envSets).toEqual([])
   const pane = await mountPane($)
-  expect(await pane.find({ text: /New sessions start on it\./ })).toBeDefined()
+  expect(await pickedIn(pane, 'start-on')).toBe('login')
   await pane.unmount()
 })
 
@@ -3217,10 +3344,7 @@ test('with a fresh 5-hour window picked, a new session moves where one hasn\'t s
   await clock.advance(36_000)
   expect(w.toasts.filter(t => /^Switched to/.test(t))).toEqual([expect.stringMatching(/^Switched to Claude account 2 .*: its 5-hour window hadn't started\.$/)])
   const pane = await mountPane($)
-  // Said once, in Claude Code's login's line, not again in the rotation's.
-  expect((await pane.findAll({ text: /New sessions start on an account whose 5-hour window hasn't started/ })).filter(e => e.type === 'Text').map(e => e.text)).toEqual([
-    expect.stringMatching(/^Claude Code's login: account 1 .*New sessions start on an account whose 5-hour window hasn't started, the one whose week resets soonest, or on it when none has one\./),
-  ])
+  expect(await pickedIn(pane, 'start-on')).toBe('fresh')
   await pane.unmount()
 })
 
@@ -3751,8 +3875,8 @@ test('without CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG, on Claude Code 2.1.339 or late
   expect((await pane.find({ type: 'Link' }))?.props).toMatchObject({ href: 'https://github.com/ivokund/claude-account-rotator#claude-codes-account-question' })
   expect(await pane.find({ type: 'Text', text: 'To fix it, add this line under "env" in ~/.claude/settings.json:' })).toBeDefined()
   expect((await pane.findAll({ type: 'Code' })).map(c => c.props.source)).toEqual(['"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"', 'claude --resume session-1'])
-  // The rotation still tries: its rule stands under the box.
-  expect(await pane.find({ type: 'Text', text: /^Once the account in use has 10% of its 5-hour window/ })).toBeDefined()
+  // The rotation still tries: its settings stand as they were.
+  expect(await pickedIn(pane, 'rotate-to')).toBe('reset')
   await pane.unmount()
 })
 

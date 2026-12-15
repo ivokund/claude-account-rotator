@@ -1,11 +1,13 @@
 import { expect, test } from 'claude-code/testing'
 
 import type { Reading, RotateTo, View } from '../types'
-import { DEFAULT_FOOTER, accountsDir, asksAccount, canConnectChrome, canMove, dialogProblem, dialogText, isEnvOn, isOwnerRefusal, refusedText, unconnectableKind, agoText, availableNow, blockedAdvice, braille, browsersFrom, browsersIn, chromeNote, credentialFrom, credentialsFile, footerStyleFrom, healthOf, identityFromProfile, isChromeOnPick, isNoBrowser, isPolicyRefusal, isUnansweredCall, isSpent, keychainItem, nextReset, pickStart, pickTarget, pie, roomOf, readingAge, readingFromUsage, restartSteps, retryAfter, scopeOf, rotateToFrom, shouldLeave, slotFromEnv, spentReading, roomColor, startWhy, storageDir, stuckText, usageReadAt, windowPct, withModelWeeks } from './model'
+import { DEFAULT_FOOTER, DEFAULT_LEAVE_AT, isAtLimit, leaveAtFrom, pickMove, pickReserve, accountsDir, asksAccount, canConnectChrome, canMove, dialogProblem, dialogText, isEnvOn, isOwnerRefusal, refusedText, unconnectableKind, agoText, availableNow, blockedAdvice, braille, browsersFrom, browsersIn, chromeNote, credentialFrom, credentialsFile, footerStyleFrom, healthOf, identityFromProfile, isChromeOnPick, isNoBrowser, isPolicyRefusal, isUnansweredCall, isSpent, keychainItem, nextReset, pickStart, pickTarget, pie, roomOf, readingAge, readingFromUsage, restartSteps, retryAfter, scopeOf, rotateToFrom, shouldLeave, slotFromEnv, spentReading, roomColor, startWhy, storageDir, stuckText, usageReadAt, windowPct, withModelWeeks } from './model'
 
 const NOW = Date.parse('2026-10-12T10:00:00Z')
 const LATER = '2026-10-12T12:00:00Z'
 const WEEK_END = '2026-10-18T03:00:00Z'
+/** The leave marks most tests here were written against: 10% of the 5-hour window, 5% of the week. */
+const LEAVE = { session: 10, week: 5 }
 
 function view(
   readings: Record<string, [number, number]>,
@@ -27,6 +29,7 @@ function view(
     footer: DEFAULT_FOOTER,
     rotateTo,
     startOn: 'login',
+    leaveAt: LEAVE,
     hasFontBlocks: false,
   }
 }
@@ -36,6 +39,47 @@ test('leaves at 90% of the 5-hour window or 95% of the week, and not before', ()
   expect(shouldLeave(view({ '1': [90, 10] }), NOW)).toBe(true)
   expect(shouldLeave(view({ '1': [10, 95] }), NOW)).toBe(true)
   expect(shouldLeave(view({ '1': [0, 0] }, { '1': { kind: 'login-needed', why: 'x' } }), NOW)).toBe(true)
+})
+
+test('by default leaves at 10% of the 5-hour window or 1% of the week left; the marks are the pane\'s to pick', () => {
+  const v = (five: number, week: number) => ({ ...view({ '1': [five, week] }), leaveAt: DEFAULT_LEAVE_AT })
+  expect(shouldLeave(v(89, 98.9), NOW)).toBe(false)
+  expect(shouldLeave(v(90, 10), NOW)).toBe(true)
+  expect(shouldLeave(v(10, 99), NOW)).toBe(true)
+  expect(shouldLeave({ ...v(96, 10), leaveAt: { session: 1, week: 1 } }, NOW)).toBe(false)
+  expect(shouldLeave({ ...v(10, 91), leaveAt: { session: 1, week: 10 } }, NOW)).toBe(true)
+  expect(leaveAtFrom(undefined)).toEqual({ session: 10, week: 1 })
+  expect(leaveAtFrom({ session: 5, week: 10 })).toEqual({ session: 5, week: 10 })
+  // A part that is none of the choices is the default's.
+  expect(leaveAtFrom({ session: 50, week: '5' })).toEqual({ session: 10, week: 1 })
+})
+
+test('with every login past its marks the session moves only once its own is at its limit, to the one with the most room before its limit', () => {
+  const all = view({ '1': [93, 40], '2': [30, 99.5], '3': [96, 50], '4': [100, 20] })
+  expect(pickTarget(all, NOW)).toBeUndefined()
+  // Past its mark but short of its limit: the session stays, and uses this login's room first.
+  expect(pickMove(all, NOW)).toBeUndefined()
+  expect(pickReserve(all, NOW)?.id).toBe('3')
+  // At its limit, read or marked by a hit: on to 3, with 4% left, not 2 with half a percent of its week, nor 4 at its limit.
+  const hit = { ...all, readings: { ...all.readings, '1': spentReading(all.readings['1'], NOW) } }
+  expect(isAtLimit(hit.readings['1'], NOW)).toBe(true)
+  expect(pickMove(hit, NOW)?.id).toBe('3')
+  // Out of its sign-in, the same.
+  expect(pickMove({ ...all, health: { ...all.health, '1': { kind: 'login-needed', why: 'x' } } }, NOW)?.id).toBe('3')
+  // A press, Rotate now, moves on once the login in use is past its mark.
+  expect(pickMove(all, NOW, true)?.id).toBe('3')
+  expect(pickMove(view({ '1': [50, 40], '2': [95, 40] }), NOW, true)).toBeUndefined()
+  // A login with room comes first, reserve or not.
+  expect(pickMove({ ...hit, readings: { ...hit.readings, '2': { fiveHour: { pct: 10, resetsAt: LATER }, sevenDay: { pct: 20, resetsAt: WEEK_END }, at: NOW } } }, NOW)?.id).toBe('2')
+  // None left before its limit: none.
+  expect(pickMove(view({ '1': [100, 40], '2': [100, 30] }), NOW)).toBeUndefined()
+})
+
+test('a limit hit fills the week where its room, weighed as five times the 5-hour window\'s, is the less: the turn more likely ran out of week', () => {
+  const r = (five: number, week: number) => ({ fiveHour: { pct: five, resetsAt: LATER }, sevenDay: { pct: week, resetsAt: WEEK_END }, at: NOW - 1 })
+  expect(spentReading(r(30, 99.5), NOW)).toMatchObject({ fiveHour: { pct: 30 }, sevenDay: { pct: 100 } })
+  expect(spentReading(r(40, 60), NOW)).toMatchObject({ fiveHour: { pct: 100 }, sevenDay: { pct: 60 } })
+  expect(spentReading(r(97, 99.5), NOW)).toMatchObject({ fiveHour: { pct: 100 }, sevenDay: { pct: 99.5 } })
 })
 
 test('picks the signed-in login with the most room, never a spent or locked one', () => {
@@ -50,14 +94,14 @@ test('picks the signed-in login with the most room, never a spent or locked one'
 test('ranks logins by what they can serve now: the 5-hour room, nothing once the week is spent', () => {
   // A fresh session with a busy week beats a half-used session with a fresh week.
   expect(pickTarget(view({ '1': [95, 50], '2': [10, 80], '3': [50, 0] }), NOW)?.id).toBe('2')
-  expect(availableNow({ fiveHour: { pct: 10, resetsAt: LATER }, sevenDay: { pct: 80, resetsAt: WEEK_END }, at: NOW }, NOW)).toBe(90)
-  expect(availableNow({ fiveHour: { pct: 10, resetsAt: LATER }, sevenDay: { pct: 96, resetsAt: WEEK_END }, at: NOW }, NOW)).toBe(0)
+  expect(availableNow({ fiveHour: { pct: 10, resetsAt: LATER }, sevenDay: { pct: 80, resetsAt: WEEK_END }, at: NOW }, NOW, LEAVE)).toBe(90)
+  expect(availableNow({ fiveHour: { pct: 10, resetsAt: LATER }, sevenDay: { pct: 96, resetsAt: WEEK_END }, at: NOW }, NOW, LEAVE)).toBe(0)
   // Nor once the Fable week is spent, for a session on Fable; one on another model has the 5-hour room.
   const fableSpent = { fiveHour: { pct: 10, resetsAt: LATER }, sevenDay: { pct: 50, resetsAt: WEEK_END }, models: { Fable: { pct: 96, resetsAt: WEEK_END } }, at: NOW }
-  expect(availableNow(fableSpent, NOW, 'Fable')).toBe(0)
-  expect(availableNow(fableSpent, NOW)).toBe(90)
+  expect(availableNow(fableSpent, NOW, LEAVE, 'Fable')).toBe(0)
+  expect(availableNow(fableSpent, NOW, LEAVE)).toBe(90)
   // Reset since it was read: unknown, which the rotation counts as fresh.
-  expect(availableNow({ fiveHour: { pct: 97, resetsAt: LATER }, at: NOW }, Date.parse(LATER) + 1)).toBeUndefined()
+  expect(availableNow({ fiveHour: { pct: 97, resetsAt: LATER }, at: NOW }, Date.parse(LATER) + 1, LEAVE)).toBeUndefined()
   expect(pickTarget(view({ '1': [95, 50], '2': [97, 10] }), NOW + 3 * 3600_000)?.id).toBe('2')
 })
 
@@ -84,7 +128,7 @@ test('a login whose plan reports no 5-hour window is ranked by its week: its roo
   v.readings['2'] = weekOnly(60, '2026-10-16T03:00:00Z')
   v.readings['3'] = weekOnly(20, '2026-10-14T03:00:00Z')
   // Not 100% free each, which left the first on the list.
-  expect(roomOf(v.readings['2'], NOW)).toBe(40)
+  expect(roomOf(v.readings['2'], NOW, LEAVE)).toBe(40)
   expect(pickTarget(v, NOW)?.id).toBe('3')
   v.readings['3'] = weekOnly(80, '2026-10-14T03:00:00Z')
   expect(pickTarget(v, NOW)?.id).toBe('2')
@@ -97,7 +141,7 @@ test('a login whose plan reports no 5-hour window is ranked by its week: its roo
   mixed.readings['2'] = weekOnly(70)
   expect(pickTarget(mixed, NOW)?.id).toBe('3')
   // A 5-hour window that reset since its reading stays fresh, not its week's room.
-  expect(roomOf({ fiveHour: { pct: 97, resetsAt: LATER }, sevenDay: { pct: 60, resetsAt: WEEK_END }, at: NOW }, Date.parse(LATER) + 1)).toBeUndefined()
+  expect(roomOf({ fiveHour: { pct: 97, resetsAt: LATER }, sevenDay: { pct: 60, resetsAt: WEEK_END }, at: NOW }, Date.parse(LATER) + 1, LEAVE)).toBeUndefined()
 })
 
 test('a limit hit before the usage shows it fills the window that limits the login, keeping its reset', () => {
@@ -150,10 +194,10 @@ test('a Fable session leaves at 95% of the Fable week and picks by the smaller r
   // Account 2 has the most week left, but only 6% of its Fable week.
   expect(pickTarget(onFable, NOW)?.id).toBe('3')
   expect(pickTarget(opus, NOW)?.id).toBe('2')
-  expect(roomOf(readings['2'], NOW, 'Fable')).toBe(6)
-  expect(roomOf(readings['2'], NOW)).toBe(90)
+  expect(roomOf(readings['2'], NOW, LEAVE, 'Fable')).toBe(6)
+  expect(roomOf(readings['2'], NOW, LEAVE)).toBe(90)
   // With a 5-hour window, the smaller of what it can serve now and the Fable week.
-  expect(roomOf({ fiveHour: { pct: 10, resetsAt: LATER }, sevenDay: { pct: 30, resetsAt: WEEK_END }, models: fable(70), at: NOW }, NOW, 'Fable')).toBe(30)
+  expect(roomOf({ fiveHour: { pct: 10, resetsAt: LATER }, sevenDay: { pct: 30, resetsAt: WEEK_END }, models: fable(70), at: NOW }, NOW, LEAVE, 'Fable')).toBe(30)
 })
 
 test('the next account frees up once the last of its spent windows resets: a window with room, soon as it resets, frees nothing', () => {
@@ -182,8 +226,8 @@ test('a turn on Fable that hits a limit fills the Fable week where it is the ful
   expect(spentReading(five, NOW, 'Fable')).toEqual({ ...five, fiveHour: { pct: 100, resetsAt: LATER } })
   // The week fuller than the Fable week: the turn more likely ran out of week, which sessions on other models must see too.
   const week = { fiveHour: { pct: 20, resetsAt: LATER }, sevenDay: { pct: 94, resetsAt: WEEK_END }, models: { Fable: { pct: 30, resetsAt: WEEK_END } }, at: NOW }
-  expect(spentReading(week, NOW, 'Fable')).toEqual({ ...week, fiveHour: { pct: 100, resetsAt: LATER } })
-  expect(isSpent(spentReading(week, NOW, 'Fable'), NOW)).toBe(true)
+  expect(spentReading(week, NOW, 'Fable')).toEqual({ ...week, sevenDay: { pct: 100, resetsAt: WEEK_END } })
+  expect(isSpent(spentReading(week, NOW, 'Fable'), NOW, LEAVE)).toBe(true)
   // Level, as all are once the windows reset: no reason to single the Fable week out.
   const level = { fiveHour: { pct: 0 }, sevenDay: { pct: 0, resetsAt: WEEK_END }, models: { Fable: { pct: 0, resetsAt: WEEK_END } }, at: NOW }
   expect(spentReading(level, NOW, 'Fable')).toEqual({ ...level, fiveHour: { pct: 100 } })
@@ -298,7 +342,7 @@ test('a stored rotation choice is kept when known, else the soonest reset', () =
 test('a window whose reset time has passed since its reading is unknown, and not spent', () => {
   expect(windowPct({ pct: 97, resetsAt: LATER }, Date.parse(LATER) + 1)).toBeUndefined()
   expect(windowPct({ pct: 97, resetsAt: LATER }, NOW)).toBe(97)
-  expect(isSpent({ fiveHour: { pct: 97, resetsAt: LATER }, at: NOW }, Date.parse(LATER) + 1)).toBe(false)
+  expect(isSpent({ fiveHour: { pct: 97, resetsAt: LATER }, at: NOW }, Date.parse(LATER) + 1, LEAVE)).toBe(false)
 })
 
 test('reads the usage endpoint body as /usage serves it', () => {

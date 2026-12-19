@@ -2,6 +2,10 @@
 
 What each version of the account rotator changed. To get each one as Claude Code starts, turn on auto-update: in `/plugin`, open **Marketplaces**, pick **claude-account-rotator** and choose **Enable auto-update**. To update by hand, run `claude plugin marketplace update claude-account-rotator`, then `claude plugin update account-rotator@claude-account-rotator`, and start a new session.
 
+## 0.8.1 - 2026-12-19
+
+- **Says what Team and Enterprise seats allow now.** Since mid-December 2026, Claude Code keeps a session on a Team or Enterprise seat once the session has used it: the mod can move a session onto a seat once, not off it. The notice now says so, and what to do: resume the conversation in a new session, which starts on your `/login`. The README's [Team and Enterprise accounts](README.md#team-and-enterprise-accounts) gives two settings that lift the lock, both tested; we don't recommend either.
+
 ## 0.8.0 - 2026-12-15
 
 - **Uses more of each week.** The rotation used to leave an account with 5% of its week left, room that is lost when the week resets. It now leaves with 1% by default. **Usage based rotation** in the panel picks when, under **When**: **session has** and **or week has** 10%, 5% or 1% left. A 5-hour window still defaults to 10%, as its room comes back within hours. Fable's week follows the week's setting.

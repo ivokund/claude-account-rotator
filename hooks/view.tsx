@@ -435,7 +435,7 @@ function chromeProblem(view: View): string | undefined {
     return `No Chrome extension answers as ${named(view, own)}. Open Chrome and check its Claude extension is signed in with that email; if it is, restart Chrome.`
   }
   if (!canConnectChrome(view)) {
-    if (view.isSwitchBlocked) return `This window can't switch to ${named(view, own)}. ${restartSteps(view)}`
+    if (view.isSwitchBlocked) return `This session can't switch to ${named(view, own)}. ${restartSteps(view)}`
     return `The mod doesn't move this window to ${named(view, own)}: Claude Code asks first, as the box at the top says.`
   }
   return undefined
@@ -497,7 +497,7 @@ function ChromeSettings(ui: Ui, view: View, act: Actions) {
   // A window that can't switch accounts has a press on its own account only: it says why, once.
   const isStuck = !canMove(view) && listed.some(a => a.id !== view.activeId)
   const stuck = view.isSwitchBlocked
-    ? `This window can't switch accounts, so Chrome can't move to another one here. ${restartSteps(view)}`
+    ? `This session can't switch accounts, so Chrome can't move to another one here. ${restartSteps(view)}`
     : "The mod doesn't move this window to another account, as Claude Code asks first, so Chrome can't move either."
   const problem = chromeProblem(view) ?? (isStuck ? stuck : undefined)
   return section(ui, 'chrome', 'Chrome', [
@@ -805,7 +805,7 @@ function DialogBox(ui: Ui, view: View) {
 /** The pane's first line while Claude Code's security policy refuses every switch. */
 function blockedRule(view: View): string {
   return (
-    `Can't switch accounts in this session. ${blockedAdvice(view)} More in the README.`
+    `Can't switch accounts in this session. ${blockedAdvice(view)} Workarounds in the README.`
   )
 }
 

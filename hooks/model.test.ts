@@ -463,16 +463,16 @@ test('a session that can\'t switch says to stop a background session, which /exi
   const onSeat = { ...view({ '1': [10, 10], '2': [100, 30] }), activeId: '2', sessionId: 'session-1', isSwitchBlocked: true }
   expect(restartSteps(onSeat)).toBe('Quit (in a background session, /stop: /exit only detaches), then run: claude --resume session-1')
   expect(restartSteps({ ...onSeat, sessionId: undefined })).toMatch(/then run: claude --continue$/)
-  expect(blockedAdvice(onSeat)).toMatch(/starts or reloads plugins\. Fix: Quit \(in a background session, \/stop: \/exit only detaches\), then run: claude --resume session-1\. Not \/restart/)
+  expect(blockedAdvice(onSeat)).toMatch(/keeps a session on a Team or Enterprise seat once it has used it\. To move on: Quit \(in a background session, \/stop: \/exit only detaches\), then run: claude --resume session-1\. Not \/restart/)
   expect(blockedAdvice(onSeat)).not.toMatch(/\/login/)
   // Started on a seat as Claude Code's login: a personal sign-in there first, or the new session starts on the seat again.
   const onLogin = { ...view({ '1': [100, 30], '2': [10, 10] }), sessionId: 'session-1', isSwitchBlocked: true }
   expect(blockedAdvice(onLogin)).toMatch(/Fix: \/login with your personal \(Pro or Max\) account\. Quit .*claude --resume session-1\.$/)
   // Spent where it can't leave, while another login has room: what to do.
   expect(stuckText(onSeat, NOW)).toBe(
-    "Account 2 is out of usage, and this window can't switch accounts. Quit (in a background session, /stop: /exit only detaches), then run: claude --resume session-1",
+    "Account 2 is out of usage, and this session can't switch accounts. Quit (in a background session, /stop: /exit only detaches), then run: claude --resume session-1",
   )
-  expect(stuckText(onLogin, NOW)).toMatch(/^Account 1 is out of usage, and this window can't switch accounts\. \/login with your personal \(Pro or Max\) account\. Quit /)
+  expect(stuckText(onLogin, NOW)).toMatch(/^Account 1 is out of usage, and this session can't switch accounts\. \/login with your personal \(Pro or Max\) account\. Quit /)
   // Free to switch, with room, or with nowhere to go: nothing to say.
   expect(stuckText({ ...onSeat, isSwitchBlocked: false }, NOW)).toBeUndefined()
   expect(stuckText({ ...onSeat, activeId: '1' }, NOW)).toBeUndefined()

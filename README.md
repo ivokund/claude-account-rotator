@@ -40,7 +40,7 @@ Click it for the panel: **Usage based rotation**, which picks when the rotation 
 - **Rotates.** Once the account in use is down to 10% of its 5-hour window or 1% of its week, the session moves to another account, and a notice says which and why. **Usage based rotation** in the panel sets both, under **When**: **session has** and **or week has** pick 10%, 5% or 1% left, and **move to** picks where: by default the account that resets **soonest**, so room about to refill is used before it does; else the one with the **most room**, or the **next in list**; or **disabled**, which leaves switching to you. A week's room left at its reset is lost, so by default the session leaves a week with 1%; a 5-hour window's room comes back within hours, so it leaves that with 10%.
 - **Uses the last few percent.** When every account is past its mark, the session stays on its account until that one runs out, then moves to the account with the most left before its limit and asks Claude to carry on. **Rotate now** moves there at once.
 - **Lets you spend an account to its limit.** **Use now** on an account past its mark keeps the window there until that account hits its limit, and the panel says so under it. Then the rotation moves on as after any limit. **Use now** on an account with room leaves it to the rotation once it runs low.
-- **Can start new windows on a fresh 5-hour window.** By default a new window starts on Claude Code's login. Set **On startup** under **Usage based rotation** to **move to an account with a fresh session**, and a new window on Claude Code's login moves, as it opens, to an account whose 5-hour window hasn't started, so windows start early and refill early: Claude Code's login itself when its window hasn't started, else the account whose week resets soonest, with at least 15% of its week left. It goes by usage read as the window opens. An account that can't be read then, as no session has used it lately, is taken by its last reading, and the toast says how old that is. Only a window that has just opened moves: a reload of the mod leaves a session at work where it is. Where the token of Claude Code's login ran out overnight, the window moves within a minute of its first request, not at once. Windows opened one after another spread over such accounts. A Team or Enterprise seat counts like any other account, and a window that starts on one can be [blocked from switching](#team-and-enterprise-accounts) like one the rotation moved there. One that connects Claude in Chrome as it opens goes there straight after. Claude.ai connectors and artifacts then go out as that account, as they do after any switch: a window loads its connectors for the account it opened on, so ones that only exist there may not answer.
+- **Can start new windows on a fresh 5-hour window.** By default a new window starts on Claude Code's login. Set **On startup** under **Usage based rotation** to **move to an account with a fresh session**, and a new window on Claude Code's login moves, as it opens, to an account whose 5-hour window hasn't started, so windows start early and refill early: Claude Code's login itself when its window hasn't started, else the account whose week resets soonest, with at least 15% of its week left. It goes by usage read as the window opens. An account that can't be read then, as no session has used it lately, is taken by its last reading, and the toast says how old that is. Only a window that has just opened moves: a reload of the mod leaves a session at work where it is. Where the token of Claude Code's login ran out overnight, the window moves within a minute of its first request, not at once. Windows opened one after another spread over such accounts. A session moved to a Team or Enterprise seat stays on it: see [Team and Enterprise accounts](#team-and-enterprise-accounts). One that connects Claude in Chrome as it opens goes there straight after. Claude.ai connectors and artifacts then go out as that account, as they do after any switch: a window loads its connectors for the account it opened on, so ones that only exist there may not answer.
 - **Knows Fable's week.** Fable has a week of its own inside each account's week: Fable use counts toward both, other models only toward the week. A session on Fable also moves on once its account's Fable week is down to the week's mark, and a session on another model doesn't. The panel shows each account's Fable week under its week, and the footer shows a Fable session whichever of the two weeks is fuller. The mod follows the model your main conversation uses, `/model` included.
 - **Recovers.** A turn that still hits a usage limit or a rejected sign-in switches accounts and asks Claude to carry on.
 - **Shows what is really in use.** Claude Code goes on sending the old account for up to 30 seconds after a switch. For those seconds the footer's in-use mark blinks, the panel says **switching**, and the toast that names the new account waits. It stops once the mod sees the session send the new account (it asks Anthropic whose sign-in the session holds), or, with nothing going on, at 35 seconds, when Claude Code will read the new one before its next request. A window left idle like that has sent nothing as the new account yet, and still follows the rotation: if that account runs low before the window's next request, it moves on again. One you moved with **Use now** stays where you put it at least until that request. If a switch doesn't take, the footer and panel go back to the old account, and the rotation stops trying the other one for that session.
@@ -56,7 +56,7 @@ Click it for the panel: **Usage based rotation**, which picks when the rotation 
 - Claude Code 2.1.299 or later, in its fullscreen renderer (`/tui fullscreen`), the only one that passes clicks on: the panel opens with a click.
 - For switching on Claude Code 2.1.339 or later, `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1`: see [Claude Code's account question](#claude-codes-account-question).
 - Any Mac terminal: Terminal.app, iTerm2, Ghostty, Warp, VS Code; on Linux, one with mouse reporting. In iTerm2 the profile's *Enable mouse reporting* must be on, in tmux `set -g mouse on`, and iTerm2's `tmux -CC` mode can't run fullscreen.
-- Claude subscription accounts (tested with Max and Team seats). For sessions that switch, keep your `/login` a personal account, Pro or Max: see [Team and Enterprise accounts](#team-and-enterprise-accounts).
+- Claude subscription accounts (tested with Pro, Max and Team seats). For sessions that switch, keep your `/login` a personal account (Pro or Max) and see [Team and Enterprise accounts](#team-and-enterprise-accounts).
 
 Claude Code's own "You've used N% of your session limit" warning can still show for a minute after a switch: the switch lands within about 35 seconds, and warnings Claude Code queued before it still play. No mod can hide it.
 
@@ -70,65 +70,39 @@ Since 2.1.339, Claude Code asks before a conversation goes on as another account
 "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"
 ```
 
-Then restart open windows: quit, then run `claude --resume <id>`, as Claude Code reads it only as it starts. `export CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` in your shell's startup file works too. Saving `settings.json` also stops switching in windows on a Team or Enterprise seat until they restart. Without it, the mod warns above the prompt and still tries: where Claude Code asks, it moves that window back and leaves it there.
+Then restart open windows: quit, then run `claude --resume <id>`, as Claude Code reads it only as it starts. `export CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` in your shell's startup file works too. Without it, the mod warns above the prompt and still tries: where Claude Code asks, it moves that window back and leaves it there.
 
 ## Team and Enterprise accounts
 
-The mod moves between personal accounts and Team or Enterprise seats. But Claude Code stops plugins from switching accounts, for the rest of a session, when:
+Claude Code guards Team and Enterprise sessions against plugins like this one. Since mid-December 2026, a session that has used a seat stays on it: the mod can move a session onto a seat once, not off it again, and a session that starts on a seat can't switch at all. Personal accounts (Pro, Max) switch freely.
 
-- **the session started on a Team or Enterprise account**, or
-- **plugins reloaded while one was in use**: `/reload-plugins`, or installing, enabling or disabling a plugin (since 2.1.299).
+- Keep your `/login` a personal account, so new sessions can switch. Add seats from the panel: **+ Add an account**, and **Sign in** to renew.
+- When a session's seat runs low, quit (in a background session, `/stop`: `/exit` only detaches) and run `claude --resume <id>`, as the line above the prompt says. It starts on your `/login`, and the mod moves it on. Not `/restart`, which stays on the seat.
 
-The block comes from a built-in security default that stops plugins you install from changing where Claude Code reads its sign-in. It also runs on any machine with managed settings. The mod tells you when a session is blocked, and marks it in the footer.
+### Workarounds
 
-Ways around it, best first:
+Either setting below lifts the lock. Both turn off protections Anthropic built for Team and Enterprise plans, and Anthropic's [Usage Policy](https://www.anthropic.com/legal/aup) forbids intentionally bypassing restrictions or guardrails built into its products. We don't recommend them: use one only on a machine you alone control, never where an organization manages Claude Code, and only if you know what it turns off. Tested with Claude Code 2.1.353 on macOS; a release can change either.
 
-| Way | Rotates | For |
-| --- | --- | --- |
-| 1. [Start on a personal account](#1-start-on-a-personal-account) | Yes | Anyone with a personal account, Pro or Max |
-| 2. [Start on a chosen account](#2-start-on-a-chosen-account) | No: restart Claude to change accounts | When all your accounts are seats |
-| 3. [Turn the security default off](#3-turn-the-security-default-off) | Yes, untested | A machine you alone control: read its warning first |
-
-### 1. Start on a personal account
-
-The fix. A session that starts on a personal account can switch, to seats as well. New sessions start on Claude Code's login, which **On startup** in the panel names:
-
-- **`/login` with your personal account (Pro or Max)** in a new session. `/login` changes Claude Code's login only in a session on it; in a session the mod moved, it signs in that account instead. It doesn't unblock the session it runs in: restart Claude after.
-- **Add Team seats from the panel**, not `/login`: **+ Add an account**, and **Sign in** to renew.
-- **Restart Claude when blocked anyway**, as after a plugin reload on a seat: quit, and run `claude --continue` or `claude --resume` to keep your conversation (or plain `claude`). Each starts on your `/login`. Not `/restart`: it stays on the account in use. In a background session, quit with `/stop`: `/exit` and ← only detach, the session goes on running on the seat, and `claude --resume` opens it again as it was. When the account in use runs out in a blocked window, the line above the prompt gives the command.
-
-### 2. Start on a chosen account
-
-Not a fix: a session started on a seat this way still can't switch. It only picks the account: with only seats, start on the one the footer shows with room, and restart Claude on another when it runs low.
-
-```sh
-CLAUDE_SECURESTORAGE_CONFIG_DIR="$HOME/.claude/accounts/2" claude --continue
-```
-
-`2` is the account's number in the footer and the panel; plain `claude` starts on account 1, Claude Code's login. In a Claude home started with `CLAUDE_CONFIG_DIR`, the folder is `accounts/2` in that directory. Type the path as here, with no `/` at the end and no `~` in quotes: Claude Code and the mod know the account by its exact text, so any other spelling can start signed out, and shows in the panel as a new account. Set it on the command, not with `export`, or every later `claude` in that shell starts there too. Numbers are reused after **Remove**: check the panel before putting one in an alias.
-
-Started this way on a personal account, a session rotates as in 1, with your `/login` left a seat.
-
-### 3. Turn the security default off
-
-> [!WARNING]
-> This removes a security protection for every plugin and every session on the machine. With it off, a plugin you install can override what an organization's policy sets for Claude Code (its hooks, prompt content, settings, tool and MCP server rules) and change where Claude Code reads sign-ins and settings from. Anthropic's [Usage Policy](https://www.anthropic.com/legal/aup) forbids intentionally bypassing restrictions or guardrails built into its products. This is a setting Claude Code offers administrators, but using it so a Team session can switch accounts may count as bypassing. Do it only on a machine you alone control, with plugins you trust. Never do it where an organization manages Claude Code, or where your Team or Enterprise organization's rules forbid it.
-
-Managed settings decide whether the default runs: once they set `prependPlugins`, it runs only if listed there. The file must be owned by an administrator, since Claude Code ignores this key in a file your account can write. If the file below already exists, it holds your organization's policy: leave it alone. Otherwise:
+**Turn the security default off.** Every plugin you install can then change where Claude Code reads sign-ins and override what an organization's policy sets: its hooks, prompt content, settings, and tool and MCP server rules. If the file already exists, it holds your organization's policy: leave it alone.
 
 ```sh
 # macOS
 sudo mkdir -p "/Library/Application Support/ClaudeCode"
 echo '{ "prependPlugins": [] }' | sudo tee "/Library/Application Support/ClaudeCode/managed-settings.json"
-
 # Linux
 sudo mkdir -p /etc/claude-code
 echo '{ "prependPlugins": [] }' | sudo tee /etc/claude-code/managed-settings.json
 ```
 
-It applies to sessions started after. Delete the file to turn the default back on. Managed settings an organization sends from Anthropic's servers can override it.
+Sessions started after it switch freely. Delete the file to undo.
 
-Untested: this follows how Claude Code 2.1.301 describes and reads the setting, but it has not been tried end to end, and a release can change it. You use it at your own risk.
+**Turn Claude Code's feature flags off.** Add this under `"env"` in `~/.claude/settings.json`, then restart open sessions:
+
+```json
+"CLAUDE_CODE_DISABLE_FEATURE_FLAGS": "1"
+```
+
+It also turns off Remote Control and everything else Anthropic turns on remotely.
 
 ## Claude in Chrome
 
@@ -158,7 +132,7 @@ As of October 2026:
 - Neither Anthropic's [Consumer Terms](https://www.anthropic.com/legal/consumer-terms) (October 8, 2025) nor its [Commercial Terms](https://www.anthropic.com/legal/commercial-terms) (June 17, 2025) forbid one person from holding more than one Claude account. The Consumer Terms forbid sharing an account's login details, so add only your own. A Team or Enterprise seat is also under its organization's rules.
 - Claude Code's [legal page](https://code.claude.com/docs/en/legal-and-compliance) says the advertised usage limits of Pro and Max assume ordinary, individual usage. It also says Anthropic may enforce its rules on sign-ins and credentials without notice. The mod signs accounts in only through Claude Code's own `claude auth login` and keeps no tokens of its own.
 - The Consumer Terms forbid reaching the Services "through automated or non-human means" except with an API key. The mod's usage check every 10 minutes and its "carry on" prompt after a switch run inside Claude Code, as part of your own session, but judge that for yourself.
-- The [Usage Policy](https://www.anthropic.com/legal/aup) forbids intentionally bypassing restrictions or guardrails built into Anthropic's products: read the warning in [Turn the security default off](#3-turn-the-security-default-off) first.
+- The [Usage Policy](https://www.anthropic.com/legal/aup) forbids intentionally bypassing restrictions or guardrails built into Anthropic's products: read [Workarounds](#workarounds) first.
 
 Terms change; this is not legal advice. Not affiliated with or endorsed by Anthropic.
 

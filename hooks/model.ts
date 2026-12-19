@@ -453,7 +453,7 @@ export type Credential = {
   refreshTokenExpiresAt?: number
   /** A new sign-in brings a new one. */
   refreshToken?: string
-  /** `subscriptionType`, the plan Claude Code reads from the sign-in: on a Team or Enterprise one it keeps plugins from switching. */
+  /** `subscriptionType`, the plan Claude Code reads from the sign-in: a window that has used a Team or Enterprise one can't switch again. */
   plan?: string
 }
 
@@ -668,8 +668,9 @@ export function slotEnv(slot: string): Record<string, string> {
 
 /**
  * Whether an error is Claude Code's security default refusing the switch: in
- * a session on a Team or Enterprise account, or on a machine with managed
- * settings, it keeps a plugin you install from changing where sign-ins are read.
+ * a window that started on or has used a Team or Enterprise seat, or on a
+ * machine with managed settings that don't set `prependPlugins`, it keeps a
+ * plugin you install from changing where sign-ins are read.
  */
 export function isPolicyRefusal(error: unknown): boolean {
   return String(error).includes('is not for plugins outside policy to change')
@@ -681,26 +682,26 @@ export function isOnNormalLogin(view: View): boolean {
 }
 
 /**
- * Why switching is blocked, and how to get a session that can switch. One on
+ * Why switching is blocked, and how to get a window that can switch. One on
  * the normal login started on a Team seat: signing that login in to a personal
- * account fixes the next session. One on a seat reloaded plugins there, or
- * started there, as `/restart` keeps the slot in use; a new session from the
- * terminal starts on the normal login already. `/login` there would sign in
- * the seat instead, as sign-ins follow the slot in use.
+ * account fixes the next window. One on a seat it moved to: Claude Code keeps a
+ * window on a seat once it has used it, and `/restart` keeps the slot in use; a
+ * new window from the terminal starts on the normal login already. `/login`
+ * there would sign in the seat instead, as sign-ins follow the slot in use.
  */
 export function blockedAdvice(view: View): string {
   return isOnNormalLogin(view)
-    ? "Claude Code doesn't let plugins switch accounts in a session that starts on a Team or Enterprise account. " +
+    ? "Claude Code doesn't let plugins switch accounts in a session that starts on a Team or Enterprise seat. " +
         `Fix: /login with your personal (Pro or Max) account. ${restartSteps(view)}.`
-    : "Claude Code doesn't let plugins switch accounts once a session on a Team or Enterprise account starts or reloads plugins. " +
-        `Fix: ${restartSteps(view)}. Not /restart, which keeps this account.`
+    : 'Claude Code keeps a session on a Team or Enterprise seat once it has used it. ' +
+        `To move on: ${restartSteps(view)}. Not /restart, which keeps this account.`
 }
 
-/** What the mod says once Claude Code's security default refuses switching. */
+/** What the mod says once Claude Code's security default refuses switching, and where the README gives the workarounds. */
 export function blockedText(view: View): string {
   return (
     `Can't switch accounts in this session. ${blockedAdvice(view)} ` +
-    'More: https://github.com/ivokund/claude-account-rotator#team-and-enterprise-accounts'
+    'Workarounds: https://github.com/ivokund/claude-account-rotator#team-and-enterprise-accounts'
   )
 }
 
@@ -728,7 +729,7 @@ export function stuckText(view: View, now: number): string | undefined {
     return `${NAME}: account ${view.activeId} is out of usage, and Claude Code asks before this conversation goes on as another. Use now next to account ${target.id} and send a message, then pick "Copy to … and continue".`
   }
   const login = isOnNormalLogin(view) ? '/login with your personal (Pro or Max) account. ' : ''
-  return `Account ${view.activeId} is out of usage, and this window can't switch accounts. ${login}${restartSteps(view)}`
+  return `Account ${view.activeId} is out of usage, and this session can't switch accounts. ${login}${restartSteps(view)}`
 }
 
 /** What the mod submits to have Claude carry on once the session has moved, its turn cut short. */
@@ -1086,7 +1087,7 @@ export function identityFromProfile(body: unknown): Identity | undefined {
   }
 }
 
-/** A Team or Enterprise plan: Claude Code keeps plugins from switching accounts in a session that starts on one. */
+/** A Team or Enterprise plan: Claude Code keeps plugins from switching accounts in a window that starts on one or has used one. */
 export const isSeatPlan = (plan: string | undefined): boolean => plan === 'team' || plan === 'enterprise'
 
 /** A plan as the pane names it: personal Max or Pro, or a Team or Enterprise seat. */

@@ -691,11 +691,11 @@ test('where Claude Code\'s security policy refuses switching, as on a Team seat,
   w.usage['tok-2'] = [10, 30]
   const clock = world(on, w, TWO_LOGINS)
   await start($, clock)
-  const notice = (t: string) => /^Can't switch accounts in this session/.test(t) && /#team-and-enterprise-accounts/.test(t)
+  const notice = (t: string) => /^Can't switch accounts in this session/.test(t) && /Workarounds: https:\/\/github\.com\/ivokund\/claude-account-rotator#team-and-enterprise-accounts$/.test(t)
   expect(w.toasts.filter(notice)).toHaveLength(1)
   // On the normal login, a personal sign-in there gives the next session one that can switch.
   expect(w.toasts.find(notice)).toMatch(
-    /session that starts on a Team or Enterprise account\. Fix: \/login with your personal \(Pro or Max\) account\. Quit \(in a background session, \/stop: \/exit only detaches\), then run: claude --resume session-1\./,
+    /session that starts on a Team or Enterprise seat\. Fix: \/login with your personal \(Pro or Max\) account\. Quit \(in a background session, \/stop: \/exit only detaches\), then run: claude --resume session-1\./,
   )
   // The login in use runs out: no switch is tried, and what to do about it is said once.
   w.usage['tok-1'] = [95, 41]
@@ -705,7 +705,7 @@ test('where Claude Code\'s security policy refuses switching, as on a Team seat,
   await clock.settle()
   await clock.advance(36_000)
   expect(w.toasts.filter(notice)).toHaveLength(1)
-  expect(w.toasts.filter(t => /^Account 1 is out of usage, and this window can't switch accounts\. \/login with your personal/.test(t))).toHaveLength(1)
+  expect(w.toasts.filter(t => /^Account 1 is out of usage, and this session can't switch accounts\. \/login with your personal/.test(t))).toHaveLength(1)
   expect(w.submitted).toEqual([])
   const footer = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'SessionMode', props: { modes: [] } })
   expect((await footer.find({ type: 'Text', text: '⚠' }))?.props).toMatchObject({ color: 'warning' })
@@ -714,7 +714,7 @@ test('where Claude Code\'s security policy refuses switching, as on a Team seat,
   expect(w.panes).toEqual(['claude-accounts'])
   await footer.unmount()
   const pane = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'Pane', requestId: 'claude-accounts', props: PANE_PROPS })
-  expect((await pane.find({ type: 'Text', text: /^Can't switch accounts in this session\. .*starts on a Team/ }))?.props).toMatchObject({ color: 'warning' })
+  expect((await pane.find({ type: 'Text', text: /^Can't switch accounts in this session\. .*starts on a Team.* Workarounds in the README\.$/ }))?.props).toMatchObject({ color: 'warning' })
   await pane.press({ key: 'rotate' })
   await clock.settle()
   expect(w.toasts.filter(notice)).toHaveLength(2)
@@ -753,11 +753,11 @@ test('where the policy starts refusing once the mod has moved the session to a s
   const notice = w.toasts.filter(t => /^Can't switch accounts/.test(t))
   expect(notice).toHaveLength(1)
   expect(notice[0]).toMatch(
-    /starts or reloads plugins\. Fix: Quit \(in a background session, \/stop: \/exit only detaches\), then run: claude --resume session-1\. Not \/restart, which keeps this account\./,
+    /keeps a session on a Team or Enterprise seat once it has used it\. To move on: Quit \(in a background session, \/stop: \/exit only detaches\), then run: claude --resume session-1\. Not \/restart, which keeps this account\./,
   )
   expect(notice[0]).not.toMatch(/\/login/)
   const pane = await $.ui.mount({ plugin: 'account-rotator', surface: 'terminal', component: 'Pane', requestId: 'claude-accounts', props: PANE_PROPS })
-  expect(await pane.find({ type: 'Text', text: /^Can't switch accounts.*Fix: Quit \(in a background session, \/stop/ })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /^Can't switch accounts in this session\..*To move on: Quit \(in a background session, \/stop.* Workarounds in the README\.$/ })).toBeDefined()
   await pane.unmount()
 })
 
@@ -769,7 +769,7 @@ test('a window that can\'t switch, on a seat that runs out while another login h
   const clock = world(on, w, TWO_LOGINS)
   await start($, clock)
   const stuck =
-    "Account 2 is out of usage, and this window can't switch accounts. Quit (in a background session, /stop: /exit only detaches), then run: claude --resume session-1"
+    "Account 2 is out of usage, and this session can't switch accounts. Quit (in a background session, /stop: /exit only detaches), then run: claude --resume session-1"
   expect(w.toasts.filter(t => t === stuck)).toHaveLength(1)
   const band = await mountBand($)
   expect((await band.find({ type: 'Text', text: `⚠ ${stuck}` }))?.props).toMatchObject({ color: 'warning' })
@@ -2527,7 +2527,7 @@ test('a session Claude Code stops from switching, on another account than the ex
   expect(
     await band.find({
       type: 'Text',
-      text: "⚠ This window can't switch to account 1 (one@example.com). Quit (in a background session, /stop: /exit only detaches), then run: claude --resume session-1",
+      text: "⚠ This session can't switch to account 1 (one@example.com). Quit (in a background session, /stop: /exit only detaches), then run: claude --resume session-1",
     }),
   ).toBeDefined()
   expect(await band.find({ key: 'chrome-connect-band' })).toBeUndefined()
@@ -2541,7 +2541,7 @@ test('a session Claude Code stops from switching, on another account than the ex
   expect(
     await pane.find({
       type: 'Text',
-      text: "⚠ This window can't switch to account 1 (one@example.com). Quit (in a background session, /stop: /exit only detaches), then run: claude --resume session-1",
+      text: "⚠ This session can't switch to account 1 (one@example.com). Quit (in a background session, /stop: /exit only detaches), then run: claude --resume session-1",
     }),
   ).toBeDefined()
   await pane.unmount()
@@ -2567,7 +2567,7 @@ test('a session Claude Code stops from switching, on the extension\'s account, u
   expect(
     await pane.find({
       type: 'Text',
-      text: "⚠ This window can't switch accounts, so Chrome can't move to another one here. Quit (in a background session, /stop: /exit only detaches), then run: claude --resume session-1",
+      text: "⚠ This session can't switch accounts, so Chrome can't move to another one here. Quit (in a background session, /stop: /exit only detaches), then run: claude --resume session-1",
     }),
   ).toBeDefined()
   await pane.unmount()
